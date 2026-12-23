@@ -1,0 +1,52 @@
+/// `std.Log` integration: errors become events, the rest become breadcrumbs.
+namespace sentry
+
+priv fn log_level(level: std.log.Level) -> Level {
+    match level {
+        .Trace | .Debug => .Debug
+        .Info => .Info
+        .Warn => .Warning
+        .Error => .Error
+    }
+}
+
+priv fn field_text(field: std.log.Field) -> str {
+    match field {
+        .Str(_, v) => v.to_owned()
+        .Int(_, v) => "$v"
+        .Uint(_, v) => "$v"
+        .Float(_, v) => "$v"
+        .Bool(_, v) => "$v"
+    }
+}
+
+priv fn field_map(fields: [std.log.Field]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for field in fields { out.insert(field.key().to_owned(), field_text(field)) }
+    out
+}
+
+/// Wraps the `std.Log` underneath: every record still reaches it. `std.Log.error` also sends an
+/// event, and `info` and `warn` leave a breadcrumb.
+pub layer Log: std.Log needs { std.Log, Client } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level >= std.log.Level.Info || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.Log.emit(level, target, ctx, msg, fields)
+        if level == std.log.Level.Error {
+            let event: Event = Event.from_message(msg, .Error)
+            if !target.is_empty() { event.logger = .Some(target.clone()) }
+            event.extra = field_map(fields)
+            let _ = Client.capture_event(event)
+        } else if level >= std.log.Level.Info {
+            Client.add_breadcrumb(Breadcrumb {
+                message: msg.clone(),
+                category: if target.is_empty() { "log" } else { target.clone() },
+                level: log_level(level),
+                data: field_map(fields),
+            })
+        }
+    }
+    ..
+}

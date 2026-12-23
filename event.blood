@@ -1,0 +1,146 @@
+/// The event payload, and the envelope that carries it.
+namespace sentry
+
+pub const SDK_NAME: str = "sentry.blood"
+pub const SDK_VERSION: str = "0.0.1"
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Level { Debug, Info, Warning, Error, Fatal }
+
+/// One stack frame. Sentry wants the frame that failed last.
+@derive(Eq, std.Json)
+pub struct Frame {
+    @std.Json(omit_empty: true)
+    pub function: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub filename: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub lineno: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub instruction_addr: Option<str> = .None,
+    pub in_app: bool = true,
+}
+
+@derive(Eq, std.Json)
+pub struct Stacktrace { pub frames: Vec<Frame> }
+
+/// How an exception reached Sentry. `handled: false` is a crash.
+@derive(Eq, std.Json)
+pub struct Mechanism {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub handled: bool,
+}
+
+@derive(Eq, std.Json)
+pub struct Exception {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub value: str,
+    pub mechanism: Mechanism = Mechanism { kind: "generic", handled: true },
+    @std.Json(omit_empty: true)
+    pub stacktrace: Option<Stacktrace> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct ExceptionList { pub values: Vec<Exception> }
+
+@derive(Eq, std.Json)
+pub struct Message { pub formatted: str }
+
+/// Something that happened before the event. `timestamp` is filled in when it's empty.
+@derive(Eq, std.Json)
+pub struct Breadcrumb {
+    pub message: str,
+    pub category: str = "default",
+    pub level: Level = .Info,
+    pub timestamp: str = "",
+    @std.Json(omit_empty: true)
+    pub data: Map<str, str> = Map.new(),
+}
+
+@derive(Eq, std.Json)
+pub struct BreadcrumbList { pub values: Vec<Breadcrumb> }
+
+@derive(Eq, std.Json)
+pub struct User {
+    @std.Json(omit_empty: true)
+    pub id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub username: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub email: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct Runtime {
+    pub name: str = "Blood",
+    @std.Json(rename: "type")
+    pub kind: str = "runtime",
+}
+
+@derive(Eq, std.Json)
+pub struct Contexts { pub runtime: Runtime = Runtime {} }
+
+@derive(Eq, std.Json)
+pub struct Sdk {
+    pub name: str = SDK_NAME,
+    pub version: str = SDK_VERSION,
+}
+
+/// A Sentry event. The client fills in the id, the time, and whatever the scope and options
+/// know; a field you set yourself wins.
+@derive(Eq, std.Json)
+pub struct Event {
+    pub event_id: str = "",
+    pub timestamp: str = "",
+    pub platform: str = "other",
+    pub level: Level = .Error,
+    @std.Json(omit_empty: true)
+    pub logger: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub release: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub environment: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub message: Option<Message> = .None,
+    @std.Json(omit_empty: true)
+    pub exception: Option<ExceptionList> = .None,
+    @std.Json(omit_empty: true)
+    pub breadcrumbs: Option<BreadcrumbList> = .None,
+    @std.Json(omit_empty: true)
+    pub user: Option<User> = .None,
+    @std.Json(omit_empty: true)
+    pub tags: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub extra: Map<str, str> = Map.new(),
+    pub contexts: Contexts = Contexts {},
+    pub sdk: Sdk = Sdk {},
+}
+
+pub fn Event.from_message(text: str, level: Level) -> Event {
+    Event { level, message: .Some(Message { formatted: text.clone() }) }
+}
+
+pub fn Event.from_exception(move e: Exception, level: Level = .Error) -> Event {
+    Event { level, exception: .Some(ExceptionList { values: [move e] }) }
+}
+
+@derive(std.Json)
+priv struct EnvelopeHeader { event_id: str, sent_at: str, sdk: Sdk }
+
+@derive(std.Json)
+priv struct ItemHeader {
+    @std.Json(rename: "type")
+    kind: str,
+    length: u64,
+}
+
+/// `event` as an envelope: a header line, an item header line, then the payload.
+pub fn envelope(event: Event, sent_at: str) -> str {
+    let payload: str = std.json.encode(event)
+    let head: str = std.json.encode(EnvelopeHeader { event_id: event.event_id.clone(), sent_at: sent_at.clone(), sdk: Sdk {} })
+    let item: str = std.json.encode(ItemHeader { kind: "event", length: payload.len() })
+    "$head\n$item\n$payload\n"
+}

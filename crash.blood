@@ -1,0 +1,106 @@
+/// Turns the last words of a Blood program into an event.
+///
+/// A trap ends the process without running `defer`, so nothing inside it can report the crash.
+/// `tourniquet` watches from outside and hands the program's stderr to `parse_crash`.
+namespace sentry
+
+priv const TRAP: str = "blood trap: "
+priv const FAILURE: str = "blood failure: "
+
+priv struct TrapSite { function: str, filename: Option<str>, lineno: Option<u64>, detail: str }
+
+/// Where `needle` starts in `text`, or the end of `text`.
+priv fn find_or_end(text: str, needle: str) -> u64 { text.find(needle) ?? text.len() }
+
+/// `#<package>:<name>` as the backtrace spells it, `<package>_<name>`.
+priv fn symbol_of(function: str) -> str { function.replace(":", "_") }
+
+/// Drops the `package:` prefix.
+priv fn short_name(function: str) -> str {
+    let colon: u64 = function.find(":") ?? return function.clone()
+    function[colon + 1..].clone()
+}
+
+/// Reads `FUNCTION at FILE:LINE[: DETAIL]` or `FUNCTION (expr N)[: DETAIL]`.
+priv fn parse_site(text: str) -> TrapSite {
+    if (try text.find(" at ")) is .Ok(at) {
+        let function: str = text[0..at].clone()
+        let place: str = text[at + 4..].clone()
+        let file_end: u64 = find_or_end(place, ":")
+        let after: str = if file_end < place.len() { place[file_end + 1..].clone() } else { "" }
+        let line_end: u64 = find_or_end(after, ":")
+        let line: str = after[0..line_end].clone()
+        let detail: str = if line_end < after.len() { after[line_end + 1..].trim() } else { "" }
+        let lineno: Option<u64> = (try std.num.parse_u64(line)).ok()
+        return TrapSite { function, filename: .Some(place[0..file_end].clone()), lineno, detail }
+    }
+    let paren: u64 = find_or_end(text, " (expr")
+    let close: u64 = find_or_end(text, "): ")
+    let detail: str = if close < text.len() { text[close + 3..].clone() } else { "" }
+    TrapSite { function: text[0..paren].clone(), filename: .None, lineno: .None, detail }
+}
+
+/// Whether `symbol` is the program's own code, not the runtime around it.
+priv fn is_app(symbol: str) -> bool {
+    symbol != "main" && symbol != "_start" && !symbol.starts_with("std_") && !symbol.starts_with("__")
+}
+
+/// Reads `#N SYMBOL (0xADDR)` or `#N 0xADDR`.
+priv fn parse_frame(line: str) -> Option<Frame> {
+    let text: str = line.trim()
+    if !text.starts_with("#") { return .None }
+    let space: u64 = text.find(" ") ?? return .None
+    let rest: str = text[space + 1..].trim()
+    if rest.starts_with("0x") { return .Some(Frame { instruction_addr: .Some(rest), in_app: false }) }
+    let open: u64 = rest.find(" (0x") ?? return .None
+    if !rest.ends_with(")") { return .None }
+    let symbol: str = rest[0..open].clone()
+    let addr: str = rest[open + 2..rest.len() - 1].clone()
+    let in_app: bool = is_app(symbol)
+    .Some(Frame { function: .Some(symbol), instruction_addr: .Some(addr), in_app })
+}
+
+priv fn trap_event(head: str, trace: Vec<str>) -> Event {
+    let code_end: u64 = find_or_end(head, " in ")
+    let code: str = head[0..code_end].clone()
+    let site: TrapSite = parse_site(if code_end < head.len() { head[code_end + 4..].clone() } else { "?" })
+    // The trap line knows the file and line, so its frame stands in for the backtrace's own.
+    let frames: Vec<Frame> = [Frame { function: .Some(short_name(site.function)), filename: site.filename.clone(), lineno: site.lineno }]
+    let symbol: str = symbol_of(site.function)
+    for line in trace {
+        if parse_frame(line) is .Some(frame) {
+            if frames.len() == 1 && (frame.function.clone() ?? "") == symbol {
+                frames[0].instruction_addr = frame.instruction_addr.clone()
+            } else {
+                frames.push(frame.clone())
+            }
+        }
+    }
+    frames.reverse()
+    Event.from_exception(Exception {
+        kind: code.clone(),
+        value: if site.detail.is_empty() { "trapped in ${short_name(site.function)}" } else { site.detail.clone() },
+        mechanism: Mechanism { kind: "trap", handled: false },
+        stacktrace: .Some(Stacktrace { frames }),
+    }, .Fatal)
+}
+
+/// The event for the last trap or uncaught failure in `stderr`, or `.None` if there isn't one.
+/// Only the crash report is used; the rest of `stderr` never leaves the machine.
+pub fn parse_crash(stderr: str) -> Option<Event> {
+    let lines: Vec<str> = stderr.lines()
+    let at: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].starts_with(TRAP) || lines[i].starts_with(FAILURE) { at = .Some(i) }
+    }
+    let .Some(start) = at else { return .None }
+    let line: str = lines[start].clone()
+    if line.starts_with(FAILURE) {
+        return .Some(Event.from_exception(Exception {
+            kind: "UncaughtFailure",
+            value: line[FAILURE.len()..].clone(),
+            mechanism: Mechanism { kind: "failure", handled: false },
+        }, .Fatal))
+    }
+    .Some(trap_event(line[TRAP.len()..].clone(), lines.slice(start + 1, lines.len())))
+}

@@ -1,0 +1,164 @@
+namespace sentry
+
+const TEST_DSN: str = "https://b10d@o0.ingest.sentry.io/42"
+
+test "a DSN splits into its parts" {
+    let dsn = Dsn.parse(TEST_DSN)?
+    assert dsn.key == "b10d"
+    assert dsn.envelope_url() == "https://o0.ingest.sentry.io/api/42/envelope/"
+}
+
+test "a self-hosted DSN keeps its port" {
+    assert Dsn.parse("http://b10d@localhost:9000/1")?.envelope_url() == "http://localhost:9000/api/1/envelope/"
+}
+
+test "an old DSN loses its secret" {
+    assert Dsn.parse("https://b10d:hush@sentry.io/1")?.auth_header().contains("hush") == false
+}
+
+test "bad DSNs are refused" {
+    for raw in ["", "sentry.io/1", "https://sentry.io/1", "https://@sentry.io/1", "https://b10d@sentry.io", "https://b10d@sentry.io/", "https://b10d@sentry.io/x", "https://b10d@/1", "ftp://b10d@sentry.io/1"] {
+        assert (try Dsn.parse(raw)) is .Err
+    }
+}
+
+test "any text after a trap marker is still a crash" (seed: u64, mut random: std.Tape) {
+    let text = random.draw<str>()
+    let _ = try Dsn.parse("https://$text")
+    assert parse_crash("blood trap: $text") is .Some
+    assert parse_crash("blood trap: x in y at $text\n  #$text") is .Some
+}
+
+/// The event in the envelope the stub received at `at`, decoded from the wire.
+fn sent(at: u64) -> Event needs { http.ClientStubCtrl } fails { std.json.Bad, std.NotFound, std.Malformed } {
+    let request = http.ClientStubCtrl.requests().get(at)?
+    let .Bytes(data) = request.body else { fail std.NotFound {} }
+    let lines = std.bytes.to_str(data)?.lines()
+    assert lines.len() == 3
+    assert lines[1] == "{\"type\":\"event\",\"length\":${lines[2].len()}}"
+    std.json.decode<Event>(lines[2])?
+}
+
+fn crumbs_of(event: Event) -> Vec<Breadcrumb> {
+    match event.breadcrumbs { .Some(list) => list.values.clone(), .None => [] }
+}
+
+fn error_of(event: Event) -> Exception fails { std.NotFound } {
+    let .Some(list) = event.exception else { fail std.NotFound {} }
+    list.values.get(0)?
+}
+
+fn accept_all() -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, headers: http.ClientHeaders.new(), body: [] })
+}
+
+test "an event carries the scope that was set before it" {
+    let options = Options { dsn: TEST_DSN, release: .Some("app@1.0") }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        Client.set_tag("blood.type", "O-negative")
+        Client.set_user(.Some(User { id: .Some("vlad") }))
+        Client.add_breadcrumb(Breadcrumb { message: "paper cut" })
+        let id = Client.capture_error("Hemorrhage", "too many liters")
+        assert id is .Some
+
+        let event = sent(0)?
+        assert event.event_id == (id ?? "")
+        assert event.release == .Some("app@1.0")
+        assert event.tags.lookup("blood.type") == .Some("O-negative")
+        assert event.user == .Some(User { id: .Some("vlad") })
+        assert crumbs_of(event)[0].message == "paper cut"
+        let error = error_of(event)?
+        assert error.kind == "Hemorrhage"
+        assert error.value == "too many liters"
+    }
+}
+
+test "the oldest breadcrumb goes first" {
+    let options = Options { dsn: TEST_DSN }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        for i in 0..MAX_BREADCRUMBS + 1 { Client.add_breadcrumb(Breadcrumb { message: "$i" }) }
+        let _ = Client.capture_message("full")
+        let crumbs = crumbs_of(sent(0)?)
+        assert crumbs.len() == MAX_BREADCRUMBS
+        assert crumbs[0].message == "1"
+        assert crumbs[MAX_BREADCRUMBS - 1].message == "$MAX_BREADCRUMBS"
+    }
+}
+
+test "no DSN sends nothing" {
+    let options = Options {}
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        assert Client.capture_message("hello?") is .None
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an unreachable Sentry is not the app's problem" {
+    let options = Options { dsn: TEST_DSN }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        assert Client.capture_message("hello?") is .None
+    }
+}
+
+test "a rate limit holds until it ends" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "10")?
+    let config = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 429, headers, body: [] })
+    let options = Options { dsn: TEST_DSN }
+    provide { http.Client.Stub(move config), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        assert Client.capture_message("one") is .None
+        assert Client.capture_message("two") is .None
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.TestControl.advance(std.time.seconds(10))
+        assert Client.capture_message("three") is .None
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "std.Log errors become events and the rest breadcrumbs" {
+    let options = Options { dsn: TEST_DSN }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options), std.Log.Null, Log } {
+        std.Log.debug("not worth keeping")
+        std.Log.info("needle in", [.Uint("gauge", 21)])
+        assert http.ClientStubCtrl.request_count() == 0
+        std.Log.error("vein not found", [.Str("arm", "left")])
+        assert http.ClientStubCtrl.request_count() == 1
+        let event = sent(0)?
+        assert event.message == .Some(Message { formatted: "vein not found" })
+        assert event.extra.lookup("arm") == .Some("left")
+        let crumbs = crumbs_of(event)
+        assert crumbs.len() == 1
+        assert crumbs[0].data.lookup("gauge") == .Some("21")
+    }
+}
+
+test "a trap becomes a crash with the failing frame last" {
+    let stderr = "starting\nblood trap: bounds_check in crash:crash.pick at main.blood:3: index 7 out of bounds for len 2\nbacktrace:\n  #0 crash_crash.pick (0x5603011c0533)\n  #1 crash_crash.main (0x5603011c0327)\n  #2 main (0x5603011c1091)\n  #3 0x7f12d722a600\n"
+    let .Some(event) = parse_crash(stderr) else { assert false; return }
+    assert event.level == .Fatal
+    let error = error_of(event)?
+    assert error.kind == "bounds_check"
+    assert error.value == "index 7 out of bounds for len 2"
+    assert !error.mechanism.handled
+    let .Some(trace) = error.stacktrace else { assert false; return }
+    assert trace.frames.len() == 4
+    assert trace.frames[3] == Frame { function: .Some("crash.pick"), filename: .Some("main.blood"), lineno: .Some(3), instruction_addr: .Some("0x5603011c0533") }
+    assert trace.frames[2].in_app
+    assert !trace.frames[1].in_app
+}
+
+test "a trap without a line still has its function" {
+    let .Some(event) = parse_crash("blood trap: use_after_free in <std.rt> (expr 0)\n") else { assert false; return }
+    let error = error_of(event)?
+    assert error.value == "trapped in <std.rt>"
+}
+
+test "an uncaught failure is a crash" {
+    let .Some(event) = parse_crash("blood failure: { liters: 7 }\n") else { assert false; return }
+    let error = error_of(event)?
+    assert error.value == "{ liters: 7 }"
+}
+
+test "a clean exit has nothing to report" {
+    assert parse_crash("all good\n") is .None
+}

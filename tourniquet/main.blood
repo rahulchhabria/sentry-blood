@@ -1,0 +1,74 @@
+/// `tourniquet PROGRAM [ARGS...]`: runs a program, and reports to Sentry if it bleeds out.
+namespace tourniquet
+
+/// Stderr kept for the crash report. A trap and its backtrace come last, so the tail is enough.
+priv const TAIL_BYTES: u64 = 64 * 1024
+
+/// The program ended by a signal, reported the way a shell does.
+priv const SIGNAL_BASE: u64 = 128
+
+priv struct Ending { exit: std.sys.Exit, tail: str }
+
+/// Runs `argv` with stdin and stdout passed through, copying stderr on as it arrives.
+priv fn watch(argv: Vec<str>) -> Ending needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    })?
+    let tail = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while (child.read_stderr_some(mut chunk) ?? 0) > 0 {
+        std.sys.Stdio.write_err_bytes(chunk) ?? ()
+        tail.push_bytes(chunk)
+        if tail.len() > 2 * TAIL_BYTES {
+            let kept = std.bytes.Bytes.new()
+            kept.push_bytes(tail.view_of()[tail.len() - TAIL_BYTES..])
+            tail = kept
+        }
+        chunk.clear()
+    }
+    let exit = std.sys.IoChild.close_exit(move child)?
+    Ending { exit, tail: std.text.from_utf8_lossy(tail) }
+}
+
+priv fn exit_status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code
+        .Signal(number) => (SIGNAL_BASE + number.to_u64()).to_u8()
+        .Unknown => 1
+    }
+}
+
+/// Sends the crash in `ending`, if there is one, and says so on stderr.
+priv fn report(program: str, ending: Ending) needs { sentry.Client, std.sys.Stdio } {
+    if ending.exit is .Code(code) && code == 0 { return }
+    let .Some(event) = sentry.parse_crash(ending.tail) else { return }
+    event.tags.insert("program", std.path.file_name(program) ?? program.clone())
+    match sentry.Client.capture_event(event) {
+        .Some(id) => std.sys.Stdio.eprintln("tourniquet: applied. event $id")
+        .None => std.sys.Stdio.eprintln("tourniquet: slipped. the crash was not sent (SENTRY_DEBUG=1 says why)")
+    }
+}
+
+/// Exits with the program's own status.
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup } {
+        let argv: Vec<str> = std.os.args()
+        if argv.is_empty() {
+            std.sys.Stdio.eprintln("usage: SENTRY_DSN=... tourniquet PROGRAM [ARGS...]")
+            return 2
+        }
+        let options = sentry.Options.from_env()
+        let transport = options.transport()
+        try {
+            provide { http.ClientFetch(transport), sentry.Client.Live(move options) } {
+                let ending = watch(argv)?
+                report(argv[0], ending)
+                exit_status(ending.exit)
+            }
+        } catch {
+            sentry.BadDsn { reason } => { std.sys.Stdio.eprintln("tourniquet: bad SENTRY_DSN: $reason"); 2 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tourniquet: can't run $path: $kind"); 127 }
+        }
+    }
+}

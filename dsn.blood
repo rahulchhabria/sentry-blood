@@ -1,0 +1,58 @@
+/// DSN parsing: where events go, and the key that lets them in.
+namespace sentry
+
+/// A DSN that can't be used. The DSN itself is left out, so it never lands in a log.
+@derive(Eq, Show)
+pub struct BadDsn { pub reason: str }
+
+/// The parts of `https://KEY@HOST/PROJECT`.
+@derive(Eq)
+pub struct Dsn {
+    pub key: str,
+    /// Scheme, host, port and any path in front of the project id.
+    pub origin: str,
+    pub project: str,
+}
+
+/// Parses `raw`, failing with the first thing wrong with it.
+pub fn Dsn.parse(raw: str) -> Dsn fails { BadDsn } {
+    let text: str = raw.trim()
+    let scheme_end: u64 = text.find("://") ?? fail BadDsn { reason: "missing scheme" }
+    let scheme: str = text[0..scheme_end].clone()
+    if scheme != "https" && scheme != "http" { fail BadDsn { reason: "scheme must be http or https" } }
+    let rest: str = text[scheme_end + 3..].clone()
+    let at: u64 = rest.find("@") ?? fail BadDsn { reason: "missing public key" }
+    // An old-style `KEY:SECRET` still parses; the secret is dropped.
+    let userinfo: str = rest[0..at].clone()
+    let key_end: u64 = userinfo.find(":") ?? userinfo.len()
+    let key: str = userinfo[0..key_end].clone()
+    if key.is_empty() { fail BadDsn { reason: "missing public key" } }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_alnum(key.byte(i)) { fail BadDsn { reason: "public key must be letters and digits" } }
+    }
+    let address: str = rest[at + 1..].clone()
+    let slash: u64 = address.len()
+    for i in 0..address.len() {
+        if address.byte(i) == '/' { slash = i }
+    }
+    if slash == address.len() { fail BadDsn { reason: "missing project id" } }
+    if slash == 0 { fail BadDsn { reason: "missing host" } }
+    let project: str = address[slash + 1..].clone()
+    if project.is_empty() { fail BadDsn { reason: "missing project id" } }
+    for i in 0..project.len() {
+        if !std.text.is_ascii_digit(project.byte(i)) { fail BadDsn { reason: "project id must be a number" } }
+    }
+    let host: str = address[0..slash].clone()
+    Dsn { key, origin: "$scheme://$host", project }
+}
+
+/// Where envelopes for this project are posted.
+pub fn Dsn.envelope_url(d: Dsn) -> str {
+    // Sentry puts `/api/` after any path prefix, so `origin` keeps the prefix.
+    "${d.origin}/api/${d.project}/envelope/"
+}
+
+/// The `X-Sentry-Auth` header value.
+pub fn Dsn.auth_header(d: Dsn) -> str {
+    "Sentry sentry_version=7, sentry_client=$SDK_NAME/$SDK_VERSION, sentry_key=${d.key}"
+}

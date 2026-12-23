@@ -1,0 +1,36 @@
+/// A clinic that loses patients in two ways: one it can report, one it can't.
+namespace clinic
+
+@derive(Copy, Show)
+pub struct Hemorrhage { pub liters: u64 }
+
+fn draw(liters: u64) -> u64 needs { std.Log } fails { Hemorrhage } {
+    std.Log.info("needle in", [.Uint("liters", liters)])
+    if liters > 1 { fail Hemorrhage { liters } }
+    liters
+}
+
+/// Traps when there is no such vein.
+fn vein(veins: Vec<str>, at: u64) -> str { veins[at].clone() }
+
+/// `clinic` reports a caught failure. `clinic trap` crashes; run that one under `tourniquet`.
+pub fn main() fails { sentry.BadDsn, std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup } {
+        let options = sentry.Options.from_env()
+        let transport = options.transport()
+        provide { http.ClientFetch(transport), sentry.Client.Live(move options), std.Log.Null, sentry.Log } {
+            if std.sys.Env.arg(0) is .Some(mode) && mode == "trap" {
+                std.sys.Stdio.write_out(vein(["left", "right"], 7))?
+            }
+            sentry.Client.set_tag("blood.type", "O-negative")
+            let drawn = try { draw(5)? } catch {
+                e => {
+                    let id = sentry.Client.capture_error("Hemorrhage", e) ?? "not sent"
+                    std.sys.Stdio.write_out("event: $id\n")?
+                    0
+                }
+            }
+            std.sys.Stdio.write_out("drew $drawn liters\n")?
+        }
+    }
+}
