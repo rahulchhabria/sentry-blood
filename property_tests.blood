@@ -1,0 +1,18 @@
+namespace sentry
+
+// Separate VM properties from the native memory-guard suite.
+test "any text after a trap marker is still a crash" (seed: u64, mut random: std.Tape) {
+    let text = random.draw<str>()
+    assert parse_crash("blood trap: $text") is .Some
+    assert parse_crash("blood trap: x in y at $text\n  #$text") is .Some
+}
+
+test "arbitrary DSN components never trap" (seed: u64, mut random: std.Tape) {
+    let text = random.draw<str>()
+    let _ = try split_dsn("https://$text")
+    assert (try split_dsn("https://key@$text?query/42")) is .Err
+    if (try split_dsn("https://key@$text/42")) is .Ok(dsn) {
+        assert dsn.key == "key"
+        assert dsn.project == "42"
+    }
+}

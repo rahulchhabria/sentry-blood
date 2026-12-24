@@ -103,9 +103,18 @@ priv fn dsn_or_off(options: Options) -> Option<Dsn> fails { BadDsn } {
 
 priv fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
 
+priv fn valid_event_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
 /// Fills in what the caller left out.
 priv fn enrich(mut event: Event, scope: Scope, options: Options, id: str, now: str) {
-    if event.event_id.is_empty() { event.event_id = id.clone() }
+    if !valid_event_id(event.event_id) { event.event_id = id.clone() }
     if event.timestamp.is_empty() { event.timestamp = now.clone() }
     if event.release is .None { event.release = options.release.clone() }
     if event.environment is .None { event.environment = .Some(options.environment.clone()) }

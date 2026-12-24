@@ -1,0 +1,38 @@
+name: Hosted ingestion
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: Sentry organization slug containing the dedicated QA project
+        required: true
+        type: string
+      project:
+        description: Dedicated Sentry QA project slug (receives four synthetic events)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  hosted:
+    name: Hosted event read-back
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    environment: sentry-qa
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood
+        run: bash scripts/install-blood.sh
+      - name: Fetch locked packages
+        run: blood pkg fetch
+      - name: Send synthetic events and verify processing
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          QA_ORG: ${{ inputs.org }}
+          QA_PROJECT: ${{ inputs.project }}
+        run: |
+          test -n "$SENTRY_AUTH_TOKEN" || { echo 'Configure a read-only SENTRY_AUTH_TOKEN in the sentry-qa environment'; exit 1; }
+          test -n "$SENTRY_DSN" || { echo 'Configure the QA project SENTRY_DSN in the sentry-qa environment'; exit 1; }
+          python3 tests/hosted.py --org "$QA_ORG" --project "$QA_PROJECT"

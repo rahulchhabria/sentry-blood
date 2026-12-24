@@ -22,12 +22,6 @@ test "bad DSNs are refused" {
     }
 }
 
-test "any text after a trap marker is still a crash" (seed: u64, mut random: std.Tape) {
-    let text = random.draw<str>()
-    assert parse_crash("blood trap: $text") is .Some
-    assert parse_crash("blood trap: x in y at $text\n  #$text") is .Some
-}
-
 /// The event in the envelope the stub received at `at`, decoded from the wire.
 fn sent(at: u64) -> Event needs { http.ClientStubCtrl } fails { std.json.Bad, std.NotFound, std.Malformed } {
     let request = http.ClientStubCtrl.requests().get(at)?
@@ -160,16 +154,6 @@ test "an uncaught failure is a crash" {
 
 test "a clean exit has nothing to report" {
     assert parse_crash("all good\n") is .None
-}
-
-test "arbitrary DSN components never trap" (seed: u64, mut random: std.Tape) {
-    let text = random.draw<str>()
-    let _ = try split_dsn("https://$text")
-    assert (try split_dsn("https://key@$text?query/42")) is .Err
-    if (try split_dsn("https://key@$text/42")) is .Ok(dsn) {
-        assert dsn.key == "key"
-        assert dsn.project == "42"
-    }
 }
 
 test "reject invalid authorities and ambiguous prefixes" {
@@ -315,5 +299,22 @@ test "buffered retries stop after three attempts and permanent failures drop imm
         assert Outbox.flush() == 0
         assert Outbox.pending() == 0
         assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "full-detail events replace invalid IDs and preserve valid IDs" {
+    let options = Options { dsn: TEST_DSN, send_details: true }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        let invalid = ["", "bad", "01234567-89ab-cdef-0123-456789abcdef", "ABCDEF0123456789abcdef0123456789", "gggggggggggggggggggggggggggggggg"]
+        for i in 0..invalid.len() {
+            let event = Event.from_message("protocol", .Info)
+            event.event_id = invalid[i].clone()
+            let id = Client.capture_event(event) ?? ""
+            assert valid_event_id(id)
+            assert sent(i)?.event_id == id
+        }
+        let event = Event.from_message("protocol", .Info)
+        event.event_id = "0123456789abcdef0123456789abcdef"
+        assert Client.capture_event(event) == .Some(event.event_id.clone())
     }
 }

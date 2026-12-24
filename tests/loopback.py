@@ -10,6 +10,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from protocol import event_envelope
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -29,6 +30,9 @@ class Receiver(BaseHTTPRequestHandler):
 class Loopback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("REQUIRE_TLS_TESTS") == "1" and not (
+                shutil.which("bwrap") and shutil.which("openssl")):
+            raise RuntimeError("Required TLS fixture needs bubblewrap and OpenSSL")
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.clinic = Path(folder.name) / "clinic"
@@ -56,6 +60,7 @@ class Loopback(unittest.TestCase):
     def event(self):
         self.assertEqual(len(self.server.events), 1)
         path, headers, body = self.server.events[0]
+        event_envelope(body)
         self.assertEqual(path, "/base/api/42/envelope/")
         self.assertEqual(len(headers.get_all("User-Agent")), 1)
         self.assertEqual(headers["Content-Type"], "application/x-sentry-envelope")
@@ -72,6 +77,20 @@ class Loopback(unittest.TestCase):
         self.assertEqual(event["environment"], "local")
         self.assertEqual(event["release"], "qa@1")
         return event
+
+    def test_unicode_message_framing(self):
+        child = self.invoke(self.clinic, "message", SENTRY_SEND_DETAILS="1")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        event = self.event()
+        self.assertEqual(event["message"]["formatted"], "line one\nline two: 🩸 café")
+        self.assertEqual(event["level"], "warning")
+        body = self.server.events[0][2]
+        header, item, payload, _ = body.split(b"\n")
+        with self.assertRaises(AssertionError):
+            event_envelope(body[:-2] + b"\n")
+        bad_item = dict(json.loads(item), length=len(payload) - 1)
+        with self.assertRaises(AssertionError):
+            event_envelope(header + b"\n" + json.dumps(bad_item).encode() + b"\n" + payload + b"\n")
 
     def test_caught_error(self):
         child = self.invoke(self.clinic, SENTRY_SEND_DETAILS="1")
