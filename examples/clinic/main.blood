@@ -17,6 +17,7 @@ fn vein(veins: Vec<str>, at: u64) -> str { veins[at].clone() }
 pub fn main() fails { sentry.BadDsn, std.sys.IoError } {
     provide { std.sys.Host, http.DnsLookup } {
         let options = sentry.Options.from_env()
+        options.allowed_error_types = ["Hemorrhage"]
         let transport = options.transport()
         provide { http.ClientFetch(transport), sentry.Client.Live(move options), std.Log.Null, sentry.Log } {
             if std.sys.Env.arg(0) is .Some(mode) && mode == "trap" {

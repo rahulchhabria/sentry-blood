@@ -52,7 +52,7 @@ fn accept_all() -> http.ClientStubConfig {
 }
 
 test "an event carries the scope that was set before it" {
-    let options = Options { dsn: TEST_DSN, release: .Some("app@1.0") }
+    let options = Options { send_details: true, dsn: TEST_DSN, release: .Some("app@1.0") }
     provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
         Client.set_tag("blood.type", "O-negative")
         Client.set_user(.Some(User { id: .Some("vlad") }))
@@ -73,7 +73,7 @@ test "an event carries the scope that was set before it" {
 }
 
 test "the oldest breadcrumb goes first" {
-    let options = Options { dsn: TEST_DSN }
+    let options = Options { send_details: true, dsn: TEST_DSN }
     provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
         for i in 0..MAX_BREADCRUMBS + 1 { Client.add_breadcrumb(Breadcrumb { message: "$i" }) }
         let _ = Client.capture_message("full")
@@ -115,7 +115,7 @@ test "a rate limit holds until it ends" {
 }
 
 test "std.Log errors become events and the rest breadcrumbs" {
-    let options = Options { dsn: TEST_DSN }
+    let options = Options { send_details: true, dsn: TEST_DSN }
     provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options), std.Log.Null, Log } {
         std.Log.debug("not worth keeping")
         std.Log.info("needle in", [.Uint("gauge", 21)])
@@ -165,7 +165,11 @@ test "a clean exit has nothing to report" {
 test "arbitrary DSN components never trap" (seed: u64, mut random: std.Tape) {
     let text = random.draw<str>()
     let _ = try split_dsn("https://$text")
-    let _ = try split_dsn("https://key@$text/42")
+    assert (try split_dsn("https://key@$text?query/42")) is .Err
+    if (try split_dsn("https://key@$text/42")) is .Ok(dsn) {
+        assert dsn.key == "key"
+        assert dsn.project == "42"
+    }
 }
 
 test "reject invalid authorities and ambiguous prefixes" {
@@ -206,6 +210,7 @@ test "unrelated quotas do not suppress errors and malformed delays default to a 
     headers.set("X-Sentry-Rate-Limits", "broken")?
     headers.set("Retry-After", "12")?
     assert retry_after(429, headers) == 12
+    assert retry_after(503, headers) == 12
     headers.set("Retry-After", "invalid")?
     assert retry_after(429, headers) == 60
     headers.set("X-Sentry-Rate-Limits", "10:transaction:org")?
@@ -215,7 +220,7 @@ test "unrelated quotas do not suppress errors and malformed delays default to a 
 }
 
 test "event overrides are isolated and clearing a user takes effect" {
-    let options = Options { dsn: TEST_DSN, release: .Some("default") }
+    let options = Options { send_details: true, dsn: TEST_DSN, release: .Some("default") }
     provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
         Client.set_tag("tag", "global")
         Client.set_user(.Some(User { id: .Some("original") }))
@@ -238,5 +243,77 @@ test "event overrides are isolated and clearing a user takes effect" {
         assert second.user is .None
         assert second.release == .Some("default")
         assert second.tags.lookup("tag") == .Some("global")
+    }
+}
+
+test "default payload excludes application data even in metadata and nested errors" {
+    let options = Options { dsn: TEST_DSN, allowed_error_types: ["KnownFailure"] }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options), std.Log.Null, Log } {
+        Client.set_user(.Some(User { email: .Some("secret@example.org") }))
+        Client.set_tag("secret", "secret")
+        std.Log.info("secret", [.Str("secret", "secret")])
+        std.Log.error("secret", [.Str("secret", "secret")])
+        let event = Event.from_message("secret", .Warning)
+        event.sdk.name = "secret"
+        event.contexts.runtime.name = "secret"
+        event.timestamp = "secret"
+        event.event_id = "secret"
+        event.environment = .Some("secret")
+        event.release = .Some("secret")
+        event.platform = "secret"
+        event.logger = .Some("secret")
+        event.user = .Some(User { id: .Some("secret") })
+        event.tags.insert("secret", "secret")
+        event.extra.insert("secret", "secret")
+        event.breadcrumbs = .Some(BreadcrumbList { values: [Breadcrumb { message: "secret" }] })
+        let _ = Client.capture_event(event)
+        let _ = Client.capture_error("KnownFailure", "secret")
+        let _ = Client.capture_error("secret", "secret")
+        assert http.ClientStubCtrl.request_count() == 4
+        for req in http.ClientStubCtrl.requests() {
+            let .Bytes(body) = req.body else { assert false; return }
+            assert !std.bytes.to_str(body)?.contains("secret")
+        }
+        assert error_of(sent(2)?)?.kind == "KnownFailure"
+        assert error_of(sent(3)?)?.kind == "BloodError"
+    }
+}
+
+test "buffered capture is bounded, redacted and retries the same event after quota expiry" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "5")?
+    let config = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 429, headers, body: [] })
+    let options = Options { dsn: TEST_DSN, queue_capacity: 1 }
+    provide { http.Client.Stub(move config), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        let id = Client.capture_error("secret", "secret")
+        assert id is .Some
+        assert Client.capture_message("overflow") is .None
+        assert http.ClientStubCtrl.request_count() == 0
+        assert Outbox.flush() == 0
+        assert Outbox.pending() == 1
+        assert Outbox.flush() == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers: http.ClientHeaders.new(), body: [] }))
+        std.sys.Clock.TestControl.advance(std.time.seconds(5))
+        assert Outbox.flush() == 1
+        assert Outbox.pending() == 0
+        assert sent(0)? == sent(1)?
+        assert sent(1)?.event_id == (id ?? "")
+        assert !envelope(sent(1)?, "").contains("secret")
+    }
+}
+
+test "buffered retries stop after three attempts and permanent failures drop immediately" {
+    let options = Options { dsn: TEST_DSN, queue_capacity: 2 }
+    let config = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 503, headers: http.ClientHeaders.new(), body: [] })
+    provide { http.Client.Stub(move config), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        let _ = Client.capture_message("one")
+        let _ = Client.capture_message("two")
+        for _ in 0..3 { assert Outbox.flush() == 0 }
+        assert Outbox.pending() == 1
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 403, headers: http.ClientHeaders.new(), body: [] }))
+        assert Outbox.flush() == 0
+        assert Outbox.pending() == 0
+        assert http.ClientStubCtrl.request_count() == 4
     }
 }

@@ -13,9 +13,9 @@ An unofficial, mostly unserious Sentry SDK for [Blood](https://blood-lang.org). 
 pub fn main() fails { sentry.BadDsn } {
     provide { std.sys.Host, http.DnsLookup } {
         let options = sentry.Options.from_env()
+        options.allowed_error_types = ["Hemorrhage"]
         let transport = options.transport()
         provide { http.ClientFetch(transport), sentry.Client.Live(move options) } {
-            sentry.Client.set_tag("blood.type", "O-negative")
             let _ = sentry.Client.capture_error("Hemorrhage", "5 liters")
         }
     }
@@ -24,13 +24,34 @@ pub fn main() fails { sentry.BadDsn } {
 
 `from_env` reads `SENTRY_DSN`, `SENTRY_RELEASE` and `SENTRY_ENVIRONMENT`. With no DSN, nothing is sent. `SENTRY_DEBUG=1` prints why an event was dropped.
 
-A returned event ID means the endpoint answered with HTTP 2xx. Sentry can still filter or discard the event during processing. The client drops events during a Sentry error or global quota and honors numeric `Retry-After` on HTTP 429. It does not queue or retry them.
+Libraries can declare `needs { sentry.Client }`. The default `sentry.Client.Null` does nothing.
 
-Everything else only declares `needs { sentry.Client }`. Libraries can too: the default is `sentry.Client.Null`, which does nothing.
+## Privacy defaults
+
+**Upgrading from the original client changes what you send.** `Client.Live` builds a minimal event before delivery or buffering. It generates a fresh ID and timestamp, sends severity, SDK and runtime metadata, and includes the configured release and environment. Use non-sensitive deployment labels.
+
+- Messages and exception values become `[Filtered]`. The first exception keeps its handled flag and a fixed mechanism. Unknown types become `BloodError`. To keep distinct issues, put static, non-sensitive names in `allowed_error_types` as above. Known runtime names such as `bounds_check` and `UncaughtFailure` are built in.
+- The client omits stack frames, paths, logger names, users, tags, extra fields and breadcrumbs. It ignores caller-supplied IDs, timestamps, release and environment overrides.
+- **`SENTRY_SEND_DETAILS=1` or `options.send_details = true` opts into the full original payload.** This can expose tokens, user information, source paths, log fields and arbitrary crash text. There is no automatic secret detection in that mode.
+- Filtering happens in `Client.Live`. Direct calls to `parse_crash` and `envelope`, other logging layers, and local stderr still contain original data.
+- HTTPS is required by default. For a trusted local test receiver, explicitly set `SENTRY_ALLOW_HTTP=1` or `options.allow_http = true`. Use a dedicated transport because it permits private addresses.
+
+## Delivery and retries
+
+By default, capture waits for HTTP 2xx before returning an ID. Sentry can still discard the event during processing. During an error or global quota the client drops synchronous captures.
+
+For deferred delivery set `options.queue_capacity = 32` before providing `Client.Live`. Capture then returns an ID when queued, or `.None` if full or disabled. Call these inside the same layer on a worker or at a convenient point before shutdown.
+
+```blood
+let delivered = sentry.Outbox.flush()
+let remaining = sentry.Outbox.pending()
+```
+
+A flush performs synchronous network I/O. It stops on a transient failure and retains that event for up to two further attempts with the same ID. Schedule subsequent flushes with a delay. The client respects Sentry quotas and numeric `Retry-After` on 429 and 503. Permanent failures are discarded. Capacity counts events, including any in flight. Pending events live only in memory and are lost when the layer exits or the process crashes.
 
 ## Capture logs
 
-Add `sentry.Log` above your `std.Log` layer. `std.Log.error` sends an event, `info` and `warn` leave breadcrumbs, and every record still reaches the layer below.
+Add `sentry.Log` above your `std.Log` layer. `std.Log.error` sends an event, `info` and `warn` leave breadcrumbs in full-detail mode, and every record still reaches the layer below.
 
 ```blood
 provide { http.ClientFetch(transport), sentry.Client.Live(move options), std.Log.Null, sentry.Log } {
@@ -53,7 +74,7 @@ blood trap: bounds_check in clinic:clinic.vein at examples/clinic/main.blood:14:
 tourniquet: applied. event 5b4079fe920c4f64b6f21e55e05bfb73
 ```
 
-It passes stdin, stdout, stderr and the exit status through. Traps and uncaught failures become fatal events. An invalid wrapper DSN produces a warning and leaves the child's exit status intact. The wrapper recognizes crash markers and consecutive backtrace frames in stderr. Treat crash text as sensitive. Failure values can contain application data, and a program can print its own crash markers. Build your program with `--symbols` or `--dev` to get function names in the stack trace.
+It passes stdin, stdout, stderr and the exit status through. Traps and uncaught failures become fatal events. An invalid wrapper DSN produces a warning and leaves the child's exit status intact. The wrapper recognizes crash markers and consecutive backtrace frames in stderr. Treat crash text as sensitive. Failure values can contain application data, and a program can print its own crash markers. In full-detail mode, build your program with `--symbols` or `--dev` to get function names in the stack trace.
 
 ## Filter events
 
@@ -76,7 +97,7 @@ layer Bandage: sentry.Client needs { sentry.Client } {
 
 ## Not here yet
 
-- Capture waits for the HTTP request to finish. The client requests a 2-second connection timeout and a 5-second total timeout.
+- The client requests a 2-second connection timeout and a 5-second total timeout.
 - No tracing, sessions, sampling or source context.
 - `capture_error` takes the type name as text, and has no stack trace.
 
@@ -89,10 +110,10 @@ blood test
 python3 tests/loopback.py
 ```
 
-The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. They override `SENTRY_DSN` and do not contact Sentry.
+The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. The HTTPS test also needs Linux, bubblewrap and OpenSSL. It mounts a temporary CA only for the test child and checks rejection without it. The tests override `SENTRY_DSN` and do not contact Sentry.
 
 To check hosted ingestion, point the example at a test project and look up the printed event ID in Sentry.
 
 ```sh
-SENTRY_DSN=... SENTRY_DEBUG=1 blood run clinic.main
+SENTRY_DSN=... SENTRY_SEND_DETAILS=0 SENTRY_ENVIRONMENT=qa SENTRY_RELEASE=clinic-test SENTRY_DEBUG=1 blood run clinic.main
 ```
