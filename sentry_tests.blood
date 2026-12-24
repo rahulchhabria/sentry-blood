@@ -24,7 +24,6 @@ test "bad DSNs are refused" {
 
 test "any text after a trap marker is still a crash" (seed: u64, mut random: std.Tape) {
     let text = random.draw<str>()
-    let _ = try Dsn.parse("https://$text")
     assert parse_crash("blood trap: $text") is .Some
     assert parse_crash("blood trap: x in y at $text\n  #$text") is .Some
 }
@@ -161,4 +160,83 @@ test "an uncaught failure is a crash" {
 
 test "a clean exit has nothing to report" {
     assert parse_crash("all good\n") is .None
+}
+
+test "arbitrary DSN components never trap" (seed: u64, mut random: std.Tape) {
+    let text = random.draw<str>()
+    let _ = try split_dsn("https://$text")
+    let _ = try split_dsn("https://key@$text/42")
+}
+
+test "reject invalid authorities and ambiguous prefixes" {
+    for address in ["/prefix", "host:0", "host:65536", "host:no", "bad host", "host@host", "host?x", "host#x", "host/path\nother"] {
+        assert (try Dsn.parse("https://key@$address/42")) is .Err
+    }
+    assert (try Dsn.parse("https://key:secret/path@host/42")) is .Err
+    assert Dsn.parse(" https://key@host:8443/root/sub/42 ")?.envelope_url() == "https://host:8443/root/sub/api/42/envelope/"
+}
+
+test "only consecutive runtime frames belong to the crash" {
+    let trap = "blood trap: test in app:f (expr 1)\n"
+    for tail in ["#0 secret (0x123)", "backtrace:\n#0 0xsecret", "backtrace:\n#0 secret (0xZZ)", "backtrace:\n#0 0x12\nother\n#1 secret (0x34)", "backtrace:\n#2 secret (0x12)"] {
+        let .Some(event) = parse_crash("$trap$tail") else { assert false; return }
+        assert !envelope(event, "").contains("secret")
+    }
+}
+
+test "a successful response can limit subsequent errors" {
+    let headers = http.ClientHeaders.new()
+    headers.append("X-Sentry-Rate-Limits", "30:transaction:org, 2::org")?
+    headers.append("x-sentry-rate-limits", "4.5:default;error:org:quota:")?
+    let config = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 200, headers, body: [] })
+    let options = Options { dsn: TEST_DSN }
+    provide { http.Client.Stub(move config), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        assert Client.capture_message("one") is .Some
+        std.sys.Clock.TestControl.advance(std.time.seconds(4))
+        assert Client.capture_message("two") is .None
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert Client.capture_message("three") is .Some
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "unrelated quotas do not suppress errors and malformed delays default to a minute" {
+    let headers = http.ClientHeaders.new()
+    assert retry_after(429, headers) == 60
+    headers.set("X-Sentry-Rate-Limits", "broken")?
+    headers.set("Retry-After", "12")?
+    assert retry_after(429, headers) == 12
+    headers.set("Retry-After", "invalid")?
+    assert retry_after(429, headers) == 60
+    headers.set("X-Sentry-Rate-Limits", "10:transaction:org")?
+    assert retry_after(429, headers) == 0
+    headers.set("X-Sentry-Rate-Limits", "7::organization")?
+    assert retry_after(200, headers) == 7
+}
+
+test "event overrides are isolated and clearing a user takes effect" {
+    let options = Options { dsn: TEST_DSN, release: .Some("default") }
+    provide { http.Client.Stub(accept_all()), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, Client.Live(move options) } {
+        Client.set_tag("tag", "global")
+        Client.set_user(.Some(User { id: .Some("original") }))
+        let event = Event.from_message("line\n🩸", .Warning)
+        event.tags.insert("tag", "local")
+        event.user = .Some(User { id: .Some("temporary") })
+        event.release = .Some("override")
+        event.environment = .Some("stage")
+        event.event_id = "0123456789abcdef0123456789abcdef"
+        assert Client.capture_event(event) == .Some(event.event_id.clone())
+        let first = sent(0)?
+        assert first.tags.lookup("tag") == .Some("local")
+        assert first.message == event.message
+        assert first.user == event.user
+        assert first.release == event.release
+        assert first.environment == event.environment
+        Client.set_user(.None)
+        let _ = Client.capture_message("next")
+        let second = sent(1)?
+        assert second.user is .None
+        assert second.release == .Some("default")
+        assert second.tags.lookup("tag") == .Some("global")
+    }
 }
