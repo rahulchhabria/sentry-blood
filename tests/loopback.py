@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -44,11 +46,12 @@ class Loopback(unittest.TestCase):
         self.server.events = []
         self.server.status = 200
 
-    def invoke(self, *args, **overrides):
+    def invoke(self, *args, stdin=b"stdin\n", **overrides):
         env = dict(os.environ, SENTRY_DSN=self.dsn, SENTRY_RELEASE="qa@1",
-                   SENTRY_ENVIRONMENT="local", SENTRY_DEBUG="1")
+                   SENTRY_ENVIRONMENT="local", SENTRY_DEBUG="1",
+                   SENTRY_ALLOW_HTTP="1", SENTRY_SEND_DETAILS="0")
         env.update(overrides)
-        return subprocess.run(args, env=env, input=b"stdin\n", capture_output=True, timeout=12)
+        return subprocess.run(args, env=env, input=stdin, capture_output=True, timeout=12)
 
     def event(self):
         self.assertEqual(len(self.server.events), 1)
@@ -71,12 +74,22 @@ class Loopback(unittest.TestCase):
         return event
 
     def test_caught_error(self):
-        child = self.invoke(self.clinic)
+        child = self.invoke(self.clinic, SENTRY_SEND_DETAILS="1")
         self.assertEqual(child.returncode, 0, child.stderr)
         event = self.event()
         self.assertIn(event["event_id"].encode(), child.stdout)
         self.assertEqual(event["breadcrumbs"]["values"][0]["data"], {"liters": "5"})
         self.assertEqual(event["exception"]["values"][0]["type"], "Hemorrhage")
+
+    def test_minimal_error(self):
+        child = self.invoke(self.clinic)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        event = self.event()
+        self.assertNotIn("breadcrumbs", event)
+        self.assertNotIn("tags", event)
+        error = event["exception"]["values"][0]
+        self.assertEqual(error["type"], "Hemorrhage")
+        self.assertEqual(error["value"], "[Filtered]")
 
     def test_trap(self):
         child = self.invoke(self.wrapper, self.clinic, "trap")
@@ -87,14 +100,68 @@ class Loopback(unittest.TestCase):
         error = event["exception"]["values"][0]
         self.assertFalse(error["mechanism"]["handled"])
         self.assertEqual(error["type"], "bounds_check")
-        self.assertEqual(error["stacktrace"]["frames"][-1]["function"], "clinic.vein")
+        self.assertNotIn("stacktrace", error)
+        self.assertEqual(error["value"], "[Filtered]")
 
     def test_uncaught_failure(self):
         child = self.invoke(self.wrapper, "env", "SENTRY_DSN=bad", self.clinic)
         self.assertEqual(child.returncode, 1, child.stderr)
         error = self.event()["exception"]["values"][0]
         self.assertEqual(error["type"], "UncaughtFailure")
-        self.assertIn("missing scheme", error["value"])
+        self.assertEqual(error["value"], "[Filtered]")
+
+    def test_forged_trap(self):
+        trap = ("blood trap: secret in secret:secret at /secret/secret.blood:3: token=secret\n"
+                "backtrace:\n  #0 secret (0x1234)\n")
+        child = self.invoke(self.wrapper, "sh", "-c", "cat >&2; exit 1",
+                            SENTRY_SEND_DETAILS="true", stdin=trap.encode())
+        self.assertIn(b"token=secret", child.stderr)
+        self.assertEqual(self.event()["exception"]["values"][0]["type"], "BloodError")
+        self.assertNotIn(b"secret", self.server.events[0][2])
+
+    def test_cleartext_requires_opt_in(self):
+        child = self.invoke(self.clinic, SENTRY_ALLOW_HTTP="0")
+        self.assertNotEqual(child.returncode, 0)
+        self.assertEqual(self.server.events, [])
+
+    @unittest.skipUnless(shutil.which("bwrap") and shutil.which("openssl"),
+                         "TLS fixture needs Linux bubblewrap and OpenSSL")
+    def test_https(self):
+        # Mount a throwaway CA only inside the child. Never modify the host trust store.
+        with tempfile.TemporaryDirectory() as folder:
+            def openssl(*args):
+                subprocess.run(["openssl", *args], cwd=folder, check=True, capture_output=True)
+
+            openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=QA Root", "-keyout", "ca.key", "-out", "ca.pem",
+                    "-addext", "basicConstraints=critical,CA:TRUE")
+            openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+                    "-keyout", "server.key", "-out", "server.csr")
+            root = Path(folder)
+            (root / "ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                                      "extendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")
+            openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey",
+                    "ca.key", "-CAcreateserial", "-out", "server.pem", "-days", "1",
+                    "-extfile", "ext")
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(root / "server.pem", root / "server.key")
+            with HTTPServer(("127.0.0.1", 0), Receiver) as server:
+                server.socket = ctx.wrap_socket(server.socket, server_side=True)
+                server.status = 200
+                server.events = self.server.events
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                dsn = f"https://key@localhost:{server.server_port}/base/42"
+                try:
+                    rejected = self.invoke(self.clinic, SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
+                    self.assertIn(b"not sent", rejected.stdout)
+                    self.assertEqual(server.events, [])
+                    accepted = self.invoke("bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                                           "--proc", "/proc", "--ro-bind", root / "ca.pem",
+                                           "/etc/ssl/certs/ca-certificates.crt", "--", self.clinic,
+                                           SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
+                    self.assertIn(self.event()["event_id"].encode(), accepted.stdout)
+                finally:
+                    server.shutdown()
 
     def test_disabled_and_misconfigured(self):
         for dsn in ("", "bad"):

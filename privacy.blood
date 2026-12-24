@@ -1,0 +1,38 @@
+/// Build a new event so new fields cannot silently become part of the default payload.
+namespace sentry
+
+priv fn safe_kind(kind: str, options: Options) -> str {
+    for name in options.allowed_error_types {
+        if kind == name { return name.clone() }
+    }
+    match kind {
+        "UncaughtFailure" | "bounds_check" | "use_after_free" | "integer_overflow" |
+        "division_by_zero" | "assertion_failed" => kind.clone()
+        _ => "BloodError"
+    }
+}
+
+/// Only operator-configured metadata, generated identity/time and fixed classifications survive.
+/// In particular, a child can forge every part of a trap, including its type and symbols.
+priv fn minimal_event(event: Event, options: Options, id: str, now: str) -> Event {
+    let safe = Event {
+        event_id: id.clone(), timestamp: now.clone(), level: event.level,
+        release: options.release.clone(), environment: .Some(options.environment.clone()),
+    }
+    if event.exception is .Some(list) && !list.values.is_empty() {
+        let first = list.values[0]
+        let mechanism = match first.mechanism.kind {
+            "failure" => "failure"
+            "trap" => "trap"
+            _ => "generic"
+        }
+        safe.exception = .Some(ExceptionList { values: [Exception {
+            kind: safe_kind(first.kind, options),
+            value: "[Filtered]",
+            mechanism: Mechanism { kind: mechanism, handled: first.mechanism.handled },
+        }] })
+    } else {
+        safe.message = .Some(Message { formatted: "[Filtered]" })
+    }
+    safe
+}

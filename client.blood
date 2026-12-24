@@ -6,7 +6,7 @@ pub const MAX_BREADCRUMBS: u64 = 100
 
 /// Reports to Sentry. Every operation is infallible, so reporting an error can't cause one.
 pub shareable service Client default Client.Null {
-    /// Sends `event` and returns its id, or `.None` when it was dropped or not delivered.
+    /// Returns an id on delivery (or enqueue in buffered mode), and .None on rejection.
     fn capture_event(event: Event) -> Option<str>
     /// Remembers `crumb` for the events that follow.
     fn add_breadcrumb(crumb: Breadcrumb)
@@ -39,28 +39,50 @@ pub struct Options {
     pub dsn: str = "",
     pub release: Option<str> = .None,
     pub environment: str = "production",
+    /// Opt in to sending all event and scope fields, including crash text and user data.
+    pub send_details: bool = false,
+    /// Static application exception names that may be reported even without details.
+    pub allowed_error_types: Vec<str> = [],
+    /// Explicitly permit unencrypted transport for a trusted local receiver.
+    pub allow_http: bool = false,
+    /// Zero sends immediately. A positive capacity requires explicit Outbox.flush calls.
+    pub queue_capacity: u64 = 0,
     /// Prints dropped events to stderr.
     pub debug: bool = false,
 }
 
-/// Reads `SENTRY_DSN`, `SENTRY_RELEASE`, `SENTRY_ENVIRONMENT` and `SENTRY_DEBUG`.
+/// Reads the SENTRY_* settings documented in the README.
 pub fn Options.from_env() -> Options needs { std.sys.Env } {
     Options {
         dsn: std.sys.Env.var("SENTRY_DSN") ?? "",
         release: std.sys.Env.var("SENTRY_RELEASE"),
         environment: std.sys.Env.var("SENTRY_ENVIRONMENT") ?? "production",
+        send_details: (std.sys.Env.var("SENTRY_SEND_DETAILS") ?? "") == "1",
+        allow_http: (std.sys.Env.var("SENTRY_ALLOW_HTTP") ?? "") == "1",
         debug: (std.sys.Env.var("SENTRY_DEBUG") ?? "") == "1",
     }
 }
 
 /// Transport settings for `http.ClientFetch` that can reach this DSN. The DSN is the operator's
-/// own, so a self-hosted Sentry may sit on a private address, or on plain `http://` if it says so.
+/// own, so a self-hosted Sentry may sit on a private address, or use plain HTTP with explicit opt-in.
 /// They cover the whole layer: don't send the app's own requests through it.
 pub fn Options.transport(options: Options) -> http.ClientFetchConfig {
-    http.ClientFetchConfig { allow_http: options.dsn.trim().starts_with("http://"), allow_private_ips: true }
+    http.ClientFetchConfig { allow_http: options.allow_http && options.dsn.trim().starts_with("http://"), allow_private_ips: true }
 }
 
+/// Buffered captures never do network I/O. Flush on a worker or before leaving the layer.
+pub shareable service Outbox {
+    /// Attempts each waiting event at most once and returns the number delivered.
+    fn flush() -> u64
+    /// Includes an event currently being sent.
+    fn pending() -> u64
+}
+
+priv struct Pending { event: Event, retries: u64 = 0 }
+
 priv struct Scope {
+    queue: std.VecDeque<Pending>,
+    sending: bool = false,
     crumbs: std.VecDeque<Breadcrumb>,
     tags: Map<str, str>,
     user: Option<User>,
@@ -69,10 +91,13 @@ priv struct Scope {
 }
 
 priv fn scope_new() -> Shared<Mutex<Scope>> {
-    Shared.new_mutex(Scope { crumbs: std.VecDeque.new(), tags: Map.new(), user: .None, retry_at: 0 })
+    Shared.new_mutex(Scope { queue: std.VecDeque.new(), crumbs: std.VecDeque.new(), tags: Map.new(), user: .None, retry_at: 0 })
 }
 
 priv fn dsn_or_off(options: Options) -> Option<Dsn> fails { BadDsn } {
+    if options.dsn.trim().starts_with("http://") && !options.allow_http {
+        fail BadDsn { reason: "HTTP requires explicit allow_http" }
+    }
     if options.dsn.trim().is_empty() { .None } else { .Some(Dsn.parse(options.dsn)?) }
 }
 
@@ -129,6 +154,9 @@ priv fn retry_after(status: u16, headers: http.ClientHeaders) -> u64 {
             if applies { longest = std.num.max(longest, delay_seconds(parts[0])) }
         }
     }
+    if status == 503 && headers.get("Retry-After") is .Some(raw) {
+        return std.num.max(longest, delay_seconds(raw))
+    }
     if !has_quota && status == 429 { return delay_seconds(headers.get("Retry-After") ?? "60") }
     longest
 }
@@ -137,7 +165,10 @@ priv fn note(options: Options, text: str) needs { std.sys.Stdio } {
     if options.debug { std.sys.Stdio.eprintln("sentry: $text") }
 }
 
-priv fn deliver(dsn: Dsn, options: Options, scope: view Shared<Mutex<Scope>>, event: Event, now: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+@derive(Copy, Eq)
+priv enum Outcome { Sent, Retry, Drop }
+
+priv fn deliver(dsn: Dsn, options: Options, scope: view Shared<Mutex<Scope>>, event: Event, now: str) -> Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     try {
         // ClientFetch already writes User-Agent. X-Sentry-Auth identifies this SDK.
         let request = http.ClientRequest.post(dsn.envelope_url())
@@ -152,37 +183,102 @@ priv fn deliver(dsn: Dsn, options: Options, scope: view Shared<Mutex<Scope>>, ev
             let until = std.sys.Clock.now() + delay * 1_000_000_000
             Shared.with_mutex(scope, { mut s => s.retry_at = std.num.max(s.retry_at, until) })
         }
-        if !response.is_ok() { note(options, "event dropped, Sentry answered ${response.status}") }
-        response.is_ok()
+        if response.is_ok() { return .Sent }
+        note(options, "Sentry answered ${response.status}")
+        if http.is_retryable_status(response.status) { .Retry } else { .Drop }
     } catch {
-        http.ClientError.Request { kind, .. } => { note(options, "event dropped, $kind"); false }
-        http.ClientError.Response { status, .. } => { note(options, "event dropped, bad reply ($status)"); false }
-        e => { note(options, "event dropped, $e"); false }
+        http.ClientError.Request { method, url, kind } => {
+            note(options, "request failed")
+            let err = http.ClientError.Request { method, url, kind }
+            if err.is_retryable() { .Retry } else { .Drop }
+        }
+        http.ClientError.Response { status, .. } => { note(options, "bad reply ($status)"); .Drop }
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken |
+        http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => {
+            note(options, "invalid header")
+            .Drop
+        }
     }
 }
 
-/// Sends events to Sentry over `http.Client`, one at a time, before the call returns.
-pub layer Client.Live(move options: Options): Client
+/// Reserve the in-flight slot under the lock, then release it before any HTTP work.
+priv fn drain(target: Dsn, options: Options, scope: view Shared<Mutex<Scope>>) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let count = Shared.with_mutex(scope, { mut s => s.queue.len() })
+    let sent: u64 = 0
+    for _ in 0..count {
+        let tick = std.sys.Clock.now()
+        let next: Option<Pending> = Shared.with_mutex(scope, { mut s =>
+            if s.sending || tick < s.retry_at || s.queue.is_empty() {
+                .None
+            } else {
+                s.sending = true
+                s.queue.pop_front()
+            }
+        })
+        let .Some(item) = next else { break }
+        let result = deliver(target, options, scope, item.event, now_text())
+        let retry = result == .Retry && item.retries < 2
+        Shared.with_mutex(scope, { mut s =>
+            s.sending = false
+            if retry { s.queue.push_front(Pending { event: item.event.clone(), retries: item.retries + 1 }) }
+        })
+        if result == .Sent { sent += 1 }
+        if result == .Retry { break }
+    }
+    sent
+}
+
+/// Sends immediately by default. Buffered clients keep only the final, filtered events.
+pub layer Client.Live(move options: Options): Client, Outbox
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BadDsn } {
     let dsn: Option<Dsn> = dsn_or_off(options)?
     let scope: Shared<Mutex<Scope>> = scope_new()
 
+    fn pending() -> u64 {
+        Shared.with_mutex(scope, { mut s => s.queue.len() + (if s.sending { 1 } else { 0 }) })
+    }
+
+    fn flush() -> u64 {
+        let .Some(target) = dsn else { return 0 }
+        drain(target, options, scope)
+    }
+
     fn capture_event(event: Event) -> Option<str> {
         let .Some(target) = dsn else { note(options, "event dropped, no DSN"); return .None }
         let tick = std.sys.Clock.now()
-        if Shared.with_mutex(scope, { mut s => tick < s.retry_at }) {
+        if options.queue_capacity == 0 && Shared.with_mutex(scope, { mut s => tick < s.retry_at }) {
             note(options, "event dropped, rate limited")
             return .None
         }
         let uuid = std.Uuid.v4() ?? return .None
         let id: str = uuid.text().replace("-", "")
         let now: str = now_text()
-        let full: Event = event.clone()
-        Shared.with_mutex(scope, { mut s => enrich(mut full, s, options, id, now) })
-        if deliver(target, options, scope, full, now) { .Some(full.event_id.clone()) } else { .None }
+        let full = if options.send_details {
+            let copy = event.clone()
+            Shared.with_mutex(scope, { mut s => enrich(mut copy, s, options, id, now) })
+            copy
+        } else {
+            minimal_event(event, options, id, now)
+        }
+        if options.queue_capacity > 0 {
+            let accepted = Shared.with_mutex(scope, { mut s =>
+                let used = s.queue.len() + (if s.sending { 1 } else { 0 })
+                if used >= options.queue_capacity {
+                    false
+                } else {
+                    s.queue.push_back(Pending { event: full.clone() })
+                    true
+                }
+            })
+            if !accepted { note(options, "event dropped, queue full"); return .None }
+            return .Some(full.event_id.clone())
+        }
+        if deliver(target, options, scope, full, now) == .Sent { .Some(full.event_id.clone()) } else { .None }
     }
 
     fn add_breadcrumb(crumb: Breadcrumb) {
+        if !options.send_details { return }
         let kept: Breadcrumb = crumb.clone()
         if kept.timestamp.is_empty() { kept.timestamp = now_text() }
         Shared.with_mutex(scope, { mut s =>
@@ -192,10 +288,12 @@ pub layer Client.Live(move options: Options): Client
     }
 
     fn set_tag(key: str, value: str) {
+        if !options.send_details { return }
         Shared.with_mutex(scope, { mut s => s.tags.insert(key.clone(), value.clone()) })
     }
 
     fn set_user(user: Option<User>) {
+        if !options.send_details { return }
         Shared.with_mutex(scope, { mut s => s.user = user.clone() })
     }
 }
