@@ -178,6 +178,9 @@ class Loopback(unittest.TestCase):
                                            "--proc", "/proc", "--ro-bind", root / "ca.pem",
                                            "/etc/ssl/certs/ca-certificates.crt", "--", self.clinic,
                                            SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr.decode(errors="replace"))
+                    self.assertNotIn(b"not sent", accepted.stdout,
+                                     accepted.stderr.decode(errors="replace"))
                     self.assertIn(self.event()["event_id"].encode(), accepted.stdout)
                 finally:
                     server.shutdown()
