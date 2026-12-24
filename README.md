@@ -24,6 +24,8 @@ pub fn main() fails { sentry.BadDsn } {
 
 `from_env` reads `SENTRY_DSN`, `SENTRY_RELEASE` and `SENTRY_ENVIRONMENT`. With no DSN, nothing is sent. `SENTRY_DEBUG=1` prints why an event was dropped.
 
+A returned event ID means the endpoint answered with HTTP 2xx. Sentry can still filter or discard the event during processing. The client drops events during a Sentry error or global quota and honors numeric `Retry-After` on HTTP 429. It does not queue or retry them.
+
 Everything else only declares `needs { sentry.Client }`. Libraries can too: the default is `sentry.Client.Null`, which does nothing.
 
 ## Capture logs
@@ -51,7 +53,7 @@ blood trap: bounds_check in clinic:clinic.vein at examples/clinic/main.blood:14:
 tourniquet: applied. event 5b4079fe920c4f64b6f21e55e05bfb73
 ```
 
-It passes stdin, stdout, stderr and the exit status through. Traps and uncaught failures become fatal events. Only the crash report is sent, not the rest of stderr. Build your program with `--symbols` or `--dev` to get function names in the stack trace.
+It passes stdin, stdout, stderr and the exit status through. Traps and uncaught failures become fatal events. An invalid wrapper DSN produces a warning and leaves the child's exit status intact. The wrapper recognizes crash markers and consecutive backtrace frames in stderr. Treat crash text as sensitive. Failure values can contain application data, and a program can print its own crash markers. Build your program with `--symbols` or `--dev` to get function names in the stack trace.
 
 ## Filter events
 
@@ -74,13 +76,23 @@ layer Bandage: sentry.Client needs { sentry.Client } {
 
 ## Not here yet
 
-- Events are sent one at a time, and the call waits for Sentry (5 seconds at most).
+- Capture waits for the HTTP request to finish. The client requests a 2-second connection timeout and a 5-second total timeout.
 - No tracing, sessions, sampling or source context.
 - `capture_error` takes the type name as text, and has no stack trace.
 
 ## Try it
 
 ```sh
+blood pkg fetch
+blood check
 blood test
-SENTRY_DSN=... blood run clinic.main
+python3 tests/loopback.py
+```
+
+The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. They override `SENTRY_DSN` and do not contact Sentry.
+
+To check hosted ingestion, point the example at a test project and look up the printed event ID in Sentry.
+
+```sh
+SENTRY_DSN=... SENTRY_DEBUG=1 blood run clinic.main
 ```

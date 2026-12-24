@@ -64,8 +64,8 @@ priv struct Scope {
     crumbs: std.VecDeque<Breadcrumb>,
     tags: Map<str, str>,
     user: Option<User>,
-    /// Wall-clock nanoseconds before which nothing is sent.
-    retry_at: i64,
+    /// Monotonic nanoseconds before which nothing is sent.
+    retry_at: u64,
 }
 
 priv fn scope_new() -> Shared<Mutex<Scope>> {
@@ -97,11 +97,40 @@ priv fn enrich(mut event: Event, scope: Scope, options: Options, id: str, now: s
     }
 }
 
-/// Seconds to stop sending for after a 429. Sentry's default is a minute.
-priv fn retry_after(headers: http.ClientHeaders) -> i64 {
-    let raw: str = headers.get("Retry-After") ?? ""
-    let secs: u64 = std.num.parse_u64(raw.trim()) ?? 60
-    std.num.min(secs, 86_400).to_i64()
+/// Round fractional delays up and bound untrusted values before converting to nanoseconds.
+priv fn delay_seconds(raw: str) -> u64 {
+    let parts = raw.trim().split(".")
+    if parts.len() == 0 || parts.len() > 2 { return 60 }
+    let seconds = std.num.parse_u64(parts[0]) ?? return 60
+    if seconds >= 86_400 { return 86_400 }
+    let extra: u64 = 0
+    if parts.len() == 2 {
+        let fraction = std.num.parse_u64(parts[1]) ?? return 60
+        if fraction > 0 { extra = 1 }
+    }
+    seconds + extra
+}
+
+/// Sentry can announce quotas even on successful responses. This client emits only errors.
+priv fn retry_after(status: u16, headers: http.ClientHeaders) -> u64 {
+    let limits = headers.get_all("X-Sentry-Rate-Limits")
+    let has_quota = false
+    let longest: u64 = 0
+    for header in limits {
+        for quota in header.split(",") {
+            let parts = quota.split(":")
+            if parts.len() < 2 { continue }
+            has_quota = true
+            let categories = parts[1].trim()
+            let applies = categories.is_empty()
+            for category in categories.split(";") {
+                if category.trim() == "error" { applies = true }
+            }
+            if applies { longest = std.num.max(longest, delay_seconds(parts[0])) }
+        }
+    }
+    if !has_quota && status == 429 { return delay_seconds(headers.get("Retry-After") ?? "60") }
+    longest
 }
 
 priv fn note(options: Options, text: str) needs { std.sys.Stdio } {
@@ -110,17 +139,18 @@ priv fn note(options: Options, text: str) needs { std.sys.Stdio } {
 
 priv fn deliver(dsn: Dsn, options: Options, scope: view Shared<Mutex<Scope>>, event: Event, now: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     try {
+        // ClientFetch already writes User-Agent. X-Sentry-Auth identifies this SDK.
         let request = http.ClientRequest.post(dsn.envelope_url())
             .with_bytes_body(std.bytes.of_str(envelope(event, now)))
             .with_header("Content-Type", "application/x-sentry-envelope")?
             .with_header("X-Sentry-Auth", dsn.auth_header())?
-            .with_header("User-Agent", "$SDK_NAME/$SDK_VERSION")?
             .with_timeout(http.ClientTimeout { connect_ms: 2_000, total_ms: 5_000 })
             .with_max_response_bytes(64 * 1024)
         let response = http.Client.execute(request)?
-        if response.status == 429 {
-            let until: i64 = std.sys.Clock.wall().ns + retry_after(response.headers) * 1_000_000_000
-            Shared.with_mutex(scope, { mut s => s.retry_at = until })
+        let delay = retry_after(response.status, response.headers)
+        if delay > 0 {
+            let until = std.sys.Clock.now() + delay * 1_000_000_000
+            Shared.with_mutex(scope, { mut s => s.retry_at = std.num.max(s.retry_at, until) })
         }
         if !response.is_ok() { note(options, "event dropped, Sentry answered ${response.status}") }
         response.is_ok()
@@ -138,15 +168,15 @@ pub layer Client.Live(move options: Options): Client
     let scope: Shared<Mutex<Scope>> = scope_new()
 
     fn capture_event(event: Event) -> Option<str> {
-        let .Some(target) = dsn else { return .None }
-        let wall = std.sys.Clock.wall()
-        if Shared.with_mutex(scope, { mut s => wall.ns < s.retry_at }) {
+        let .Some(target) = dsn else { note(options, "event dropped, no DSN"); return .None }
+        let tick = std.sys.Clock.now()
+        if Shared.with_mutex(scope, { mut s => tick < s.retry_at }) {
             note(options, "event dropped, rate limited")
             return .None
         }
         let uuid = std.Uuid.v4() ?? return .None
         let id: str = uuid.text().replace("-", "")
-        let now: str = std.time.format_rfc3339(wall)
+        let now: str = now_text()
         let full: Event = event.clone()
         Shared.with_mutex(scope, { mut s => enrich(mut full, s, options, id, now) })
         if deliver(target, options, scope, full, now) { .Some(full.event_id.clone()) } else { .None }

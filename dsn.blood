@@ -16,6 +16,14 @@ pub struct Dsn {
 
 /// Parses `raw`, failing with the first thing wrong with it.
 pub fn Dsn.parse(raw: str) -> Dsn fails { BadDsn } {
+    let dsn = split_dsn(raw)?
+    if (try http.parse_url(dsn.envelope_url())) is .Err {
+        fail BadDsn { reason: "invalid host, port or path" }
+    }
+    dsn
+}
+
+priv fn split_dsn(raw: str) -> Dsn fails { BadDsn } {
     let text: str = raw.trim()
     let scheme_end: u64 = text.find("://") ?? fail BadDsn { reason: "missing scheme" }
     let scheme: str = text[0..scheme_end].clone()
@@ -24,6 +32,9 @@ pub fn Dsn.parse(raw: str) -> Dsn fails { BadDsn } {
     let at: u64 = rest.find("@") ?? fail BadDsn { reason: "missing public key" }
     // An old-style `KEY:SECRET` still parses; the secret is dropped.
     let userinfo: str = rest[0..at].clone()
+    if userinfo.contains("/") || userinfo.contains("?") || userinfo.contains("#") {
+        fail BadDsn { reason: "invalid credentials" }
+    }
     let key_end: u64 = userinfo.find(":") ?? userinfo.len()
     let key: str = userinfo[0..key_end].clone()
     if key.is_empty() { fail BadDsn { reason: "missing public key" } }
@@ -31,6 +42,9 @@ pub fn Dsn.parse(raw: str) -> Dsn fails { BadDsn } {
         if !std.text.is_ascii_alnum(key.byte(i)) { fail BadDsn { reason: "public key must be letters and digits" } }
     }
     let address: str = rest[at + 1..].clone()
+    if address.contains("@") || address.contains("?") || address.contains("#") {
+        fail BadDsn { reason: "invalid host, port or path" }
+    }
     let slash: u64 = address.len()
     for i in 0..address.len() {
         if address.byte(i) == '/' { slash = i }

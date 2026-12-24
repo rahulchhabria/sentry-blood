@@ -58,17 +58,21 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: SENTRY_DSN=... tourniquet PROGRAM [ARGS...]")
             return 2
         }
+        let ending = try { watch(argv)? } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("tourniquet: can't run $path: $kind")
+                return 127
+            }
+        }
         let options = sentry.Options.from_env()
         let transport = options.transport()
         try {
             provide { http.ClientFetch(transport), sentry.Client.Live(move options) } {
-                let ending = watch(argv)?
                 report(argv[0], ending)
-                exit_status(ending.exit)
             }
         } catch {
-            sentry.BadDsn { reason } => { std.sys.Stdio.eprintln("tourniquet: bad SENTRY_DSN: $reason"); 2 }
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("tourniquet: can't run $path: $kind"); 127 }
+            sentry.BadDsn { reason } => std.sys.Stdio.eprintln("tourniquet: bad SENTRY_DSN: $reason")
         }
+        exit_status(ending.exit)
     }
 }

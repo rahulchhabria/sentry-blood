@@ -45,17 +45,27 @@ priv fn is_app(symbol: str) -> bool {
     symbol != "main" && symbol != "_start" && !symbol.starts_with("std_") && !symbol.starts_with("__")
 }
 
+priv fn valid_address(addr: str) -> bool {
+    if !addr.starts_with("0x") || addr.len() <= 2 || addr.len() > 18 { return false }
+    for i in 2..addr.len() {
+        let c = addr.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { return false }
+    }
+    true
+}
+
 /// Reads `#N SYMBOL (0xADDR)` or `#N 0xADDR`.
-priv fn parse_frame(line: str) -> Option<Frame> {
+priv fn parse_frame(line: str, index: u64) -> Option<Frame> {
     let text: str = line.trim()
-    if !text.starts_with("#") { return .None }
+    if !text.starts_with("#$index ") { return .None }
     let space: u64 = text.find(" ") ?? return .None
     let rest: str = text[space + 1..].trim()
-    if rest.starts_with("0x") { return .Some(Frame { instruction_addr: .Some(rest), in_app: false }) }
+    if valid_address(rest) { return .Some(Frame { instruction_addr: .Some(rest), in_app: false }) }
     let open: u64 = rest.find(" (0x") ?? return .None
     if !rest.ends_with(")") { return .None }
     let symbol: str = rest[0..open].clone()
     let addr: str = rest[open + 2..rest.len() - 1].clone()
+    if !valid_address(addr) || symbol.is_empty() || symbol.contains(" ") { return .None }
     let in_app: bool = is_app(symbol)
     .Some(Frame { function: .Some(symbol), instruction_addr: .Some(addr), in_app })
 }
@@ -67,9 +77,10 @@ priv fn trap_event(head: str, trace: Vec<str>) -> Event {
     // The trap line knows the file and line, so its frame stands in for the backtrace's own.
     let frames: Vec<Frame> = [Frame { function: .Some(short_name(site.function)), filename: site.filename.clone(), lineno: site.lineno }]
     let symbol: str = symbol_of(site.function)
-    for line in trace {
-        if parse_frame(line) is .Some(frame) {
-            if frames.len() == 1 && (frame.function.clone() ?? "") == symbol {
+    if !trace.is_empty() && trace[0].trim() == "backtrace:" {
+        for i in 1..trace.len() {
+            let .Some(frame) = parse_frame(trace[i], i - 1) else { break }
+            if i == 1 && (frame.function.clone() ?? "") == symbol {
                 frames[0].instruction_addr = frame.instruction_addr.clone()
             } else {
                 frames.push(frame.clone())
