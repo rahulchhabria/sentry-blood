@@ -6,6 +6,10 @@ https://develop.sentry.dev/sdk/foundations/envelopes/event-payloads/
 import datetime
 import json
 import re
+from pathlib import Path
+
+PACKAGE_VERSION = re.search(r'version:\s*"([^"]+)"',
+                            (Path(__file__).resolve().parents[1] / "package.blood").read_text())[1]
 
 
 def timestamp(value):
@@ -29,5 +33,6 @@ def event_envelope(body):
     assert event["level"] in {"debug", "info", "warning", "error", "fatal"}
     assert header["sdk"] == event["sdk"]
     assert event["sdk"]["name"] == "sentry.blood"
+    assert event["sdk"]["version"] == PACKAGE_VERSION
     assert "message" in event or "exception" in event
     return event

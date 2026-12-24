@@ -6,7 +6,7 @@ Do not call a release complete until its acceptance criteria have evidence.
 
 | Milestone | Deliverable | Effort | Current state |
 | --- | --- | --- | --- |
-| v0.1 — Verified | Hosted ingestion tests, CI, protocol validation | 1–2 days | Verification implementation in progress |
+| v0.1 — Verified | Hosted ingestion tests, CI, protocol validation | 1–2 days | Implemented; local and hosted checks pass; merge gated by CI |
 | v0.2 — Reliable | Background delivery, shutdown, retries, client reports | 4–7 days | Bounded queue and explicit flush exist; worker/lifecycle/reporting remain |
 | v0.3 — Useful | Privacy controls, hooks, scopes, grouping, stack traces | 5–8 days | Minimal privacy defaults and crash parsing exist; richer controls remain |
 | v0.4 — Hardened | Mature TLS transport, compatibility and stress testing | 4–7 days | Local TLS fixture exists; transport remains unaudited |

@@ -114,7 +114,9 @@ python3 tests/loopback.py
 
 The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. The HTTPS test also needs Linux, bubblewrap and OpenSSL. It mounts a temporary CA only for the test child and checks rejection without it. The tests override `SENTRY_DSN` and do not contact Sentry.
 
-CI runs these checks on Linux x86_64 with Blood 0.0.20. `bash scripts/install-blood.sh`
+CI runs these checks on Ubuntu 24.04 x86_64 with Blood 0.0.20 and Clang 18.
+Blood requires Clang 16+; set `BLOOD_CC` when your default Clang is older.
+`bash scripts/install-blood.sh`
 installs the checksum-pinned compiler under `.blood/toolchain`; add that directory
 to `PATH`. `REQUIRE_TLS_TESTS=1` makes missing TLS test dependencies a failure in CI.
 The independent protocol checks cover envelope framing, UTF-8 lengths, IDs,

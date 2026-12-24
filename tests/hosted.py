@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from protocol import PACKAGE_VERSION
 
 
 class NotReady(Exception):
@@ -57,6 +58,7 @@ def verify(event, event_id, release, kind, details):
     assert event["eventID"] == event_id, "read-back event ID mismatch"
     assert event["platform"] == "other"
     assert event["sdk"]["name"] == "sentry.blood"
+    assert event["sdk"]["version"] == PACKAGE_VERSION
     assert event["release"]["version"] == release
     tags = {tag["key"]: tag["value"] for tag in event.get("tags", [])}
     assert tags["environment"] == "sdk-verification"
