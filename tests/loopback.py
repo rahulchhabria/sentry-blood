@@ -10,6 +10,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from protocol import event_envelope
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -29,6 +30,9 @@ class Receiver(BaseHTTPRequestHandler):
 class Loopback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if os.environ.get("REQUIRE_TLS_TESTS") == "1" and not (
+                shutil.which("bwrap") and shutil.which("openssl")):
+            raise RuntimeError("Required TLS fixture needs bubblewrap and OpenSSL")
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.clinic = Path(folder.name) / "clinic"
@@ -56,6 +60,7 @@ class Loopback(unittest.TestCase):
     def event(self):
         self.assertEqual(len(self.server.events), 1)
         path, headers, body = self.server.events[0]
+        event_envelope(body)
         self.assertEqual(path, "/base/api/42/envelope/")
         self.assertEqual(len(headers.get_all("User-Agent")), 1)
         self.assertEqual(headers["Content-Type"], "application/x-sentry-envelope")
@@ -72,6 +77,20 @@ class Loopback(unittest.TestCase):
         self.assertEqual(event["environment"], "local")
         self.assertEqual(event["release"], "qa@1")
         return event
+
+    def test_unicode_message_framing(self):
+        child = self.invoke(self.clinic, "message", SENTRY_SEND_DETAILS="1")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        event = self.event()
+        self.assertEqual(event["message"]["formatted"], "line one\nline two: 🩸 café")
+        self.assertEqual(event["level"], "warning")
+        body = self.server.events[0][2]
+        header, item, payload, _ = body.split(b"\n")
+        with self.assertRaises(AssertionError):
+            event_envelope(body[:-2] + b"\n")
+        bad_item = dict(json.loads(item), length=len(payload) - 1)
+        with self.assertRaises(AssertionError):
+            event_envelope(header + b"\n" + json.dumps(bad_item).encode() + b"\n" + payload + b"\n")
 
     def test_caught_error(self):
         child = self.invoke(self.clinic, SENTRY_SEND_DETAILS="1")
@@ -155,10 +174,29 @@ class Loopback(unittest.TestCase):
                     rejected = self.invoke(self.clinic, SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
                     self.assertIn(b"not sent", rejected.stdout)
                     self.assertEqual(server.events, [])
-                    accepted = self.invoke("bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
-                                           "--proc", "/proc", "--ro-bind", root / "ca.pem",
-                                           "/etc/ssl/certs/ca-certificates.crt", "--", self.clinic,
+                    sandbox = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                               "--proc", "/proc", "--ro-bind", root / "ca.pem",
+                               "/etc/ssl/certs/ca-certificates.crt", "--"]
+                    if os.environ.get("TLS_FIXTURE_SUDO") == "1":
+                        # Ubuntu hosted runners deny unprivileged UID mapping. Elevate
+                        # namespace setup only; execute with no capabilities under
+                        # the runner's UID/GID in private user and PID namespaces.
+                        # These directories contain only synthetic fixtures. Public
+                        # CA/binaries must be readable after namespace UID mapping;
+                        # OpenSSL's private key files keep their original 0600 mode.
+                        root.chmod(0o755)
+                        self.clinic.parent.chmod(0o755)
+                        keep = ("SENTRY_DSN,SENTRY_RELEASE,SENTRY_ENVIRONMENT,SENTRY_DEBUG,"
+                                "SENTRY_ALLOW_HTTP,SENTRY_SEND_DETAILS")
+                        sandbox = ["sudo", "-n", "--preserve-env=" + keep,
+                                   sandbox[0], "--unshare-user", "--unshare-pid",
+                                   "--uid", str(os.getuid()), "--gid", str(os.getgid()),
+                                   "--cap-drop", "ALL", "--die-with-parent", *sandbox[1:]]
+                    accepted = self.invoke(*sandbox, self.clinic,
                                            SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr.decode(errors="replace"))
+                    self.assertNotIn(b"not sent", accepted.stdout,
+                                     accepted.stderr.decode(errors="replace"))
                     self.assertIn(self.event()["event_id"].encode(), accepted.stdout)
                 finally:
                     server.shutdown()

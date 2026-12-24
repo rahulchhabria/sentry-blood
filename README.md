@@ -107,13 +107,47 @@ layer Bandage: sentry.Client needs { sentry.Client } {
 blood pkg fetch
 blood check
 blood test
+blood test --guard sentry_tests.blood
+blood test --fuzz 1000 property_tests.blood
 python3 tests/loopback.py
 ```
 
 The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. The HTTPS test also needs Linux, bubblewrap and OpenSSL. It mounts a temporary CA only for the test child and checks rejection without it. The tests override `SENTRY_DSN` and do not contact Sentry.
 
-To check hosted ingestion, point the example at a test project and look up the printed event ID in Sentry.
+On GitHub's Ubuntu runner, `TLS_FIXTURE_SUDO=1` uses passwordless sudo only to
+create the TLS fixture's mount namespace. The binary runs with the runner's UID/GID
+in private user/PID namespaces with all capabilities dropped. It changes neither host trust nor security
+settings. Local tests use unprivileged bubblewrap by default.
+
+CI runs these checks on Ubuntu 24.04 x86_64 with Blood 0.0.20 and Clang 18.
+Blood requires Clang 16+; set `BLOOD_CC` when your default Clang is older.
+`bash scripts/install-blood.sh`
+installs the checksum-pinned compiler under `.blood/toolchain`; add that directory
+to `PATH`. `REQUIRE_TLS_TESTS=1` makes missing TLS test dependencies a failure in CI.
+The independent protocol checks cover envelope framing, UTF-8 lengths, IDs,
+timestamps and authentication. Full-detail captures replace malformed event IDs;
+valid lowercase 32-character hexadecimal IDs are preserved.
+
+### Hosted ingestion
+
+Use a dedicated QA project. The smoke test sends four synthetic events (minimal
+caught error, minimal crash, full-detail caught error and Unicode message), then
+polls the Sentry API for their processed payloads. It checks IDs, release,
+environment, exception handling, privacy, message content and processing errors.
+It fails if events never arrive even when ingestion returned 2xx.
 
 ```sh
-SENTRY_DSN=... SENTRY_SEND_DETAILS=0 SENTRY_ENVIRONMENT=qa SENTRY_RELEASE=clinic-test SENTRY_DEBUG=1 blood run clinic.main
+python3 tests/hosted.py --org YOUR_ORG --project YOUR_QA_PROJECT
 ```
+
+Locally it uses your existing `sentry` CLI login and retrieves the selected
+project's public DSN without printing it. Alternatively provide `SENTRY_DSN` and a
+`SENTRY_AUTH_TOKEN` with project/event read access. Never commit either value.
+
+The manual **Hosted ingestion** GitHub Actions workflow uses the `sentry-qa`
+environment. Configure its `SENTRY_DSN` and read-only `SENTRY_AUTH_TOKEN` secrets
+before dispatching it with the QA organization/project slugs. Hosted credentials
+are never used in pull-request CI. A local hosted pass does not mean those CI
+secrets have been configured.
+
+See [ROADMAP.md](ROADMAP.md) for milestones and acceptance criteria.

@@ -23,6 +23,11 @@ pub fn main() fails { sentry.BadDsn, std.sys.IoError } {
             if std.sys.Env.arg(0) is .Some(mode) && mode == "trap" {
                 std.sys.Stdio.write_out(vein(["left", "right"], 7))?
             }
+            if std.sys.Env.arg(0) is .Some(mode) && mode == "message" {
+                let id = sentry.Client.capture_message("line one\nline two: 🩸 café", .Warning) ?? "not sent"
+                std.sys.Stdio.write_out("event: $id\n")?
+                return
+            }
             sentry.Client.set_tag("blood.type", "O-negative")
             let drawn = try { draw(5)? } catch {
                 e => {

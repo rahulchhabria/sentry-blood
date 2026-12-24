@@ -1,0 +1,45 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    name: Blood verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_CC: clang-18
+      REQUIRE_TLS_TESTS: '1'
+      TLS_FIXTURE_SUDO: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y clang-18 bubblewrap openssl
+      - name: Install pinned Blood
+        run: bash scripts/install-blood.sh
+      - name: Fetch locked packages
+        run: blood pkg fetch
+      - name: Type check
+        run: blood check
+      - name: Unit tests
+        run: blood test
+      - name: Native memory guards
+        run: blood test --guard sentry_tests.blood
+      - name: Parser property tests
+        run: blood test --fuzz 1000 property_tests.blood
+      - name: Compiled HTTP and HTTPS protocol tests
+        run: python3 tests/loopback.py
+      - name: Hosted test runner regressions (offline)
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Verify lockfile remains pinned
+        run: git diff --exit-code -- package.lock workspace.blood
