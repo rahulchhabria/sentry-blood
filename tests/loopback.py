@@ -174,9 +174,25 @@ class Loopback(unittest.TestCase):
                     rejected = self.invoke(self.clinic, SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
                     self.assertIn(b"not sent", rejected.stdout)
                     self.assertEqual(server.events, [])
-                    accepted = self.invoke("bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
-                                           "--proc", "/proc", "--ro-bind", root / "ca.pem",
-                                           "/etc/ssl/certs/ca-certificates.crt", "--", self.clinic,
+                    sandbox = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                               "--proc", "/proc", "--ro-bind", root / "ca.pem",
+                               "/etc/ssl/certs/ca-certificates.crt", "--"]
+                    if os.environ.get("TLS_FIXTURE_SUDO") == "1":
+                        # Ubuntu hosted runners deny unprivileged UID mapping. Elevate
+                        # namespace setup only; execute with no capabilities under
+                        # the runner's UID/GID in private user and PID namespaces.
+                        # These directories contain only synthetic fixtures. Public
+                        # CA/binaries must be readable after namespace UID mapping;
+                        # OpenSSL's private key files keep their original 0600 mode.
+                        root.chmod(0o755)
+                        self.clinic.parent.chmod(0o755)
+                        keep = ("SENTRY_DSN,SENTRY_RELEASE,SENTRY_ENVIRONMENT,SENTRY_DEBUG,"
+                                "SENTRY_ALLOW_HTTP,SENTRY_SEND_DETAILS")
+                        sandbox = ["sudo", "-n", "--preserve-env=" + keep,
+                                   sandbox[0], "--unshare-user", "--unshare-pid",
+                                   "--uid", str(os.getuid()), "--gid", str(os.getgid()),
+                                   "--cap-drop", "ALL", "--die-with-parent", *sandbox[1:]]
+                    accepted = self.invoke(*sandbox, self.clinic,
                                            SENTRY_DSN=dsn, SENTRY_ALLOW_HTTP="0")
                     self.assertEqual(accepted.returncode, 0, accepted.stderr.decode(errors="replace"))
                     self.assertNotIn(b"not sent", accepted.stdout,

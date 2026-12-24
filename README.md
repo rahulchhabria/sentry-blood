@@ -114,6 +114,11 @@ python3 tests/loopback.py
 
 The loopback tests build both programs and use a temporary HTTP receiver on `127.0.0.1`. They need Python 3 and a POSIX shell. The HTTPS test also needs Linux, bubblewrap and OpenSSL. It mounts a temporary CA only for the test child and checks rejection without it. The tests override `SENTRY_DSN` and do not contact Sentry.
 
+On GitHub's Ubuntu runner, `TLS_FIXTURE_SUDO=1` uses passwordless sudo only to
+create the TLS fixture's mount namespace. The binary runs with the runner's UID/GID
+in private user/PID namespaces with all capabilities dropped. It changes neither host trust nor security
+settings. Local tests use unprivileged bubblewrap by default.
+
 CI runs these checks on Ubuntu 24.04 x86_64 with Blood 0.0.20 and Clang 18.
 Blood requires Clang 16+; set `BLOOD_CC` when your default Clang is older.
 `bash scripts/install-blood.sh`

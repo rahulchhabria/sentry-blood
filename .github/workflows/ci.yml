@@ -18,6 +18,7 @@ jobs:
       BLOOD_NO_VERDICT_CACHE: '1'
       BLOOD_CC: clang-18
       REQUIRE_TLS_TESTS: '1'
+      TLS_FIXTURE_SUDO: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
