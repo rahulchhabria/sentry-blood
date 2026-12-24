@@ -1,11 +1,59 @@
 # Sentry for Blood
 
-You run `blood test`. We handle the results.
+Error reporting for Blood. A tourniquet for crashes.
 
-An unofficial, mostly unserious Sentry SDK for [Blood](https://blood-lang.org). The joke is the name. The events are real.
+An unofficial, experimental Sentry SDK for [Blood](https://blood-lang.org). Capture caught errors, report `std.Log.error` calls, and wrap a program with `tourniquet` to report fatal traps. The joke is the name. The events are real.
+
+This is a community side project, not an official Sentry integration or supported by Sentry.
 
 > [!WARNING]
 > Blood is pre-alpha, and its TLS is unaudited. So is this. Don't use it in production.
+
+Tested with **Blood 0.0.20 on Ubuntu 24.04 x86_64, using Clang 18** in CI. Other platforms are unverified. See the [verification results](VERIFICATION.md).
+
+## Send your first event
+
+Use a test project in Sentry (choose **Other** if creating one). Copy its DSN from **Project Settings → Client Keys (DSN)** ([Sentry's DSN guide](https://docs.sentry.io/concepts/key-terms/dsn-explainer/)). You only need the project DSN to send events; no API auth token is required.
+
+In **Bash on Ubuntu 24.04 x86_64**:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git curl ca-certificates clang-18 build-essential
+git clone --branch v0.1.0 --depth 1 https://github.com/rahulchhabria/sentry-blood.git
+cd sentry-blood
+bash scripts/install-blood.sh
+export PATH="$PWD/.blood/toolchain:$PATH"
+export BLOOD_CC=clang-18
+blood pkg fetch
+```
+
+Paste the DSN at the prompt; it is hidden while you type and stays out of shell history:
+
+```bash
+read -r -s -p "Paste your Sentry project DSN: " SENTRY_DSN
+printf '\n'
+export SENTRY_DSN
+export SENTRY_ENVIRONMENT=blood-playground
+export SENTRY_RELEASE=sentry-blood-demo@0.1.0
+export SENTRY_SEND_DETAILS=0
+blood run clinic.main
+```
+
+The clinic catches a synthetic `Hemorrhage` and prints `event: <32-character ID>` followed by `drew 0 liters`. Open **Issues** in your Sentry project, select the `blood-playground` environment, and look for **Hemorrhage: [Filtered]**. Allow a little time for processing. The printed ID acknowledges delivery; seeing the processed event in Sentry confirms ingestion.
+
+If it prints `event: not sent`, check the DSN and rerun with `SENTRY_DEBUG=1 blood run clinic.main`. No DSN means sending is disabled. The filtered message is intentional: [privacy defaults](#privacy-defaults) omit application details.
+
+For a fatal crash, keep the same shell and run:
+
+```bash
+mkdir -p .blood/bin
+blood build clinic.main --symbols -o .blood/bin/clinic
+blood build tourniquet.main --symbols -o .blood/bin/tourniquet
+.blood/bin/tourniquet .blood/bin/clinic trap
+```
+
+This deliberately exits with status **101**. The wrapper prints `tourniquet: applied. event <ID>` and sends a fatal `bounds_check` event to the same project.
 
 ## Capture an error
 
@@ -65,8 +113,9 @@ provide { http.ClientFetch(transport), sentry.Client.Live(move options), std.Log
 A Blood trap ends the process on the spot, so nothing inside it can report the crash. Clone this repo, build the tourniquet, and apply it from outside:
 
 ```sh
-blood build tourniquet.main -o /usr/local/bin/tourniquet
-SENTRY_DSN=... tourniquet ./your-program --its-args
+mkdir -p .blood/bin
+blood build tourniquet.main -o .blood/bin/tourniquet
+.blood/bin/tourniquet ./your-program --its-args
 ```
 
 ```text
@@ -95,13 +144,16 @@ layer Bandage: sentry.Client needs { sentry.Client } {
 
 `capture_event` sees the event before tags, breadcrumbs and the user are added, so filter those in `set_tag`, `add_breadcrumb` and `set_user`.
 
-## Not here yet
+## Current limits
 
 - The client requests a 2-second connection timeout and a 5-second total timeout.
+- Deferred delivery needs explicit flushing; there is no background worker, automatic shutdown flush or persistence.
 - No tracing, sessions, sampling or source context.
 - `capture_error` takes the type name as text, and has no stack trace.
 
-## Try it
+## Development and verification
+
+After installing the pinned toolchain and adding it to `PATH` as above:
 
 ```sh
 blood pkg fetch
@@ -147,7 +199,7 @@ project's public DSN without printing it. Alternatively provide `SENTRY_DSN` and
 The manual **Hosted ingestion** GitHub Actions workflow uses the `sentry-qa`
 environment. Configure its `SENTRY_DSN` and read-only `SENTRY_AUTH_TOKEN` secrets
 before dispatching it with the QA organization/project slugs. Hosted credentials
-are never used in pull-request CI. A local hosted pass does not mean those CI
-secrets have been configured.
+are never used in pull-request CI. The v0.1 [hosted verification run](https://github.com/rahulchhabria/sentry-blood/actions/runs/51503846599)
+passed for all four processed events. Reruns need valid credentials of their own.
 
 See [ROADMAP.md](ROADMAP.md) for milestones and acceptance criteria.

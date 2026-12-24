@@ -21,16 +21,19 @@ Sentry's processed-event API. The test checked SDK identity/version, release,
 environment, exception type/handled state, redaction, breadcrumbs, Unicode text
 and the absence of processing errors. It did not treat HTTP 2xx as proof of ingestion.
 
-The authoritative remote result is the **Blood verification** check on
-[PR #3](https://github.com/rahulchhabria/sentry-blood/pull/3/checks).
+Remote results: the **Blood verification** check on
+[PR #3](https://github.com/rahulchhabria/sentry-blood/pull/3/checks) and the successful
+[Hosted ingestion run](https://github.com/rahulchhabria/sentry-blood/actions/runs/51503846599),
+which verified all four processed events from GitHub Actions against merged main.
 Main requires that GitHub Actions check on an up-to-date PR, resolved conversations,
 and disallows force-pushes/deletion, with enforcement for administrators.
 
 ## Limits
 
-- The manual hosted Actions workflow is implemented but needs `SENTRY_DSN` and a
-  dedicated read-only `SENTRY_AUTH_TOKEN` in the `sentry-qa` GitHub environment.
-  Local CLI credentials were not copied to GitHub.
+- Rerunning the manual hosted Actions workflow needs a valid `SENTRY_DSN` and
+  read-only `SENTRY_AUTH_TOKEN` in the `sentry-qa` GitHub environment. Sending
+  events with the README quickstart needs only a DSN; API credentials are used
+  by the verification runner to read processed events back.
 - Local TLS interoperability checks are not a security audit. The production
   warning remains; this milestone does not replace Blood's TLS implementation.
 - Deferred delivery still requires explicit flushing. Background workers,
